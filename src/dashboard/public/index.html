@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Last-entry bot</title>
+<link rel="stylesheet" href="/styles.css" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⏱</text></svg>" />
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <span class="dot" id="conn-dot"></span>
+    <strong>last-entry</strong>
+    <span class="mode" id="mode">—</span>
+  </div>
+  <div class="bar-right">
+    <span class="muted" id="entry-band">entry —</span>
+    <button id="kill" class="kill" type="button">Stop new entries</button>
+  </div>
+</header>
+
+<main>
+  <!-- ── the live window ─────────────────────────────────────────── -->
+  <section class="hero" id="hero">
+    <div class="hero-empty" id="hero-empty">Waiting for a window…</div>
+
+    <div class="hero-body" id="hero-body" hidden>
+      <div class="hero-top">
+        <div class="slug" id="slug">—</div>
+        <div class="countdown"><span id="tau">—</span><small>s</small></div>
+      </div>
+
+      <!-- how much of the settlement average is already decided -->
+      <div class="banked">
+        <div class="banked-head">
+          <span>settlement average banked</span>
+          <span id="banked-pct">—</span>
+        </div>
+        <div class="track"><div class="fill" id="banked-bar"></div></div>
+        <div class="entry-marks"><span id="coverage-note" class="muted"></span></div>
+      </div>
+
+      <div class="no-reading" id="no-reading" hidden>
+        No reading yet — the settlement underlying cannot be reconstructed.
+        Waiting on the oracle, the strike, or the warm-up.
+      </div>
+
+      <div class="verdict" id="verdict">
+        <div class="side" id="side">—</div>
+        <div class="flip">
+          <div class="flip-num" id="flip">—</div>
+          <div class="flip-label" id="flip-label">average move needed to flip it</div>
+        </div>
+      </div>
+
+      <!-- model vs the book: the disagreement being traded -->
+      <div class="versus" id="versus">
+        <div class="vs-row">
+          <span class="vs-label">model</span>
+          <div class="vs-track"><div class="vs-fill model" id="model-bar"></div></div>
+          <span class="vs-val" id="model-val">—</span>
+        </div>
+        <div class="vs-row">
+          <span class="vs-label">book</span>
+          <div class="vs-track"><div class="vs-fill book" id="book-bar"></div></div>
+          <span class="vs-val" id="book-val">—</span>
+        </div>
+        <div class="vs-foot muted">probability of <b>Up</b></div>
+      </div>
+
+      <div class="status" id="status">—</div>
+
+      <dl class="facts">
+        <div><dt>strike</dt><dd id="strike">—</dd></div>
+        <div><dt>spot margin</dt><dd id="spot-margin">—</dd></div>
+        <div><dt>TWAP margin</dt><dd id="twap-margin">—</dd></div>
+        <div><dt>lag</dt><dd id="margin-gap">—</dd></div>
+        <div><dt>E[X(T)]</dt><dd id="expected">—</dd></div>
+        <div><dt>forecast margin</dt><dd id="margin">—</dd></div>
+        <div><dt>position</dt><dd id="held">flat</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <!-- ── the live window ─────────────────────────────────────────── -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2 id="win-title">Current window</h2>
+      <span class="muted" id="win-sub">live</span>
+    </div>
+
+    <p class="chart-note muted">
+      The window in progress, open to close, on one price axis on purpose — the
+      gap between spot and the TWAP <em>is</em> the edge. <b>Chainlink spot</b> is
+      the series the settlement TWAP averages; <b>model input</b> is whichever
+      series the model integrates, which sits ~$60 away when that is Binance.
+      The shaded tail is the 30s the contract averages; the darker slice inside
+      it is the entry band. Past windows are in the table below — click any row
+      for its entry points.
+    </p>
+    <div class="legend" id="price-legend"></div>
+    <canvas id="price-chart" height="250"></canvas>
+
+    <div class="legend" id="prob-legend" style="margin-top:16px"></div>
+    <canvas id="prob-chart" height="170"></canvas>
+  </section>
+
+  <!-- ── can the reading be trusted? ─────────────────────────────── -->
+  <section class="panel">
+    <h2>Measurement health</h2>
+    <div class="chips" id="health"></div>
+  </section>
+
+  <!-- ── is it working? ──────────────────────────────────────────── -->
+  <section class="panel">
+    <h2>Session</h2>
+    <div class="stats" id="session"></div>
+    <p class="note muted" id="breakeven"></p>
+  </section>
+
+  <section class="panel">
+    <h2>Resolved windows</h2>
+    <div class="table-scroll">
+      <table id="journal">
+        <thead>
+          <tr>
+            <th>window (ET)</th><th>τ</th><th>banked</th><th class="num">margin</th>
+            <th class="num">flip</th><th class="num">model</th><th class="num">book</th>
+            <th>called</th><th>result</th><th class="num">P&amp;L</th><th>note</th>
+          </tr>
+        </thead>
+        <tbody id="journal-body">
+          <tr class="empty"><td colspan="11">No window has resolved yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<!-- ── entry-points popup ──────────────────────────────────────── -->
+<div class="modal" id="trail-modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="trail-title">
+    <div class="modal-head">
+      <h3 id="trail-title">Entry points</h3>
+      <button id="trail-close" type="button" class="x" aria-label="close">✕</button>
+    </div>
+    <p class="muted" id="trail-sub"></p>
+    <div class="win-summary" id="trail-summary"></div>
+    <canvas id="trail-chart"></canvas>
+    <div class="legend" id="trail-legend"></div>
+    <div class="table-scroll">
+      <table id="trail-table">
+        <thead>
+          <tr>
+            <th>τ</th><th></th><th class="num">margin</th><th class="num">flip</th>
+            <th class="num">model</th><th class="num">book</th><th>what happened</th>
+          </tr>
+        </thead>
+        <tbody id="trail-body"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

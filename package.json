@@ -1,0 +1,33 @@
+{
+  "name": "polymarket-btc5m-lastentry-bot",
+  "version": "1.0.0",
+  "description": "Directional bot for Polymarket BTC 5-minute Up/Down markets: buys the outcome the 30-second settlement TWAP has already committed to, in the final seconds, and holds it to settlement.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/lastentry/index.js",
+    "bot": "tsx src/lastentry/index.ts",
+    "bot:live": "tsx src/lastentry/index.ts --mode=live",
+    "report": "tsx src/lastentry/report.ts",
+    "dev": "tsx watch src/lastentry/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "coverage": "vitest run --coverage",
+    "survey": "tsx src/lastentry/survey.ts",
+    "backtest": "tsx src/lastentry/backtest.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.5"
+  }
+}

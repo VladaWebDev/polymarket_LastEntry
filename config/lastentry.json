@@ -42,6 +42,7 @@
     "minLockedFraction": 0,
     "minCoverage": 0.98,
     "maxLockZ": 1.2,
+    "maxMarginUsd": 3,
     "maxFlipMoveUsd": 40,
     "minEdge": 0.1,
     "maxEntryPrice": 0.4,

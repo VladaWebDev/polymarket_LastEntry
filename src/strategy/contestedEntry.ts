@@ -94,6 +94,20 @@ export interface ContestedEntryConfig {
    * side would take a move big enough to be unlikely.
    */
   readonly maxFlipMoveUsd: number;
+  /**
+   * Hard ceiling on `|E[X(T)] - X(0)|`, in USD.
+   *
+   * `maxLockZ` bounds the margin in units of the model's own uncertainty, so
+   * when that uncertainty is large — early in the band, or in a volatile
+   * stretch — it admits margins far bigger than it appears to. Over 71h of
+   * recorded tape it let through 99 entries above $3, which lost $4,642
+   * between them at a 9.1% win rate against a 15.8% break-even: the worst
+   * bucket in the run by a wide margin.
+   *
+   * This is the same bound stated in dollars, where it cannot drift with an
+   * estimate. Both apply; the tighter one wins.
+   */
+  readonly maxMarginUsd: number;
   /** Minimum edge per share after fees, in probability units. */
   readonly minEdge: number;
   /**
@@ -237,6 +251,9 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
   // The inverse of the decided-outcome path: this one wants uncertainty.
   if (Math.abs(lock.z) > cfg.maxLockZ) {
     return block(`z ${lock.z.toFixed(2)} — the outcome is already decided`);
+  }
+  if (Math.abs(lock.marginUsd) > cfg.maxMarginUsd) {
+    return block(`margin $${Math.abs(lock.marginUsd).toFixed(1)} — too settled`);
   }
   if (Math.abs(lock.flipMoveUsd) > cfg.maxFlipMoveUsd) {
     return block(`needs $${Math.abs(lock.flipMoveUsd).toFixed(0)} to flip — too settled`);

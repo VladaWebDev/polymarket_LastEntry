@@ -1,0 +1,17 @@
+{
+  // Tests are excluded from the build's tsconfig so they never reach `dist`,
+  // which also leaves them untypechecked: a breaking change to a method's
+  // signature shows up as a pile of runtime failures rather than one compile
+  // error naming the call sites. `npm run typecheck:tests` checks them here.
+  //
+  // Not part of `npm run typecheck` yet: the fixtures carry a backlog of
+  // pre-existing errors (partial `BinaryMarket` and `OrderBook` literals, a
+  // stale `tailWeight` reference) that vitest never sees because it transpiles
+  // without checking. Wiring it into the main gate before those are fixed
+  // would just make the gate permanently red.
+  "extends": "./tsconfig.json",
+  // `rootDir` is src for the build; unset it here so tests may sit outside it.
+  "compilerOptions": { "noEmit": true, "rootDir": "." },
+  "include": ["src/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

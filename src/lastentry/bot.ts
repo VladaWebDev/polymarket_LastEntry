@@ -42,6 +42,7 @@ import type { LastEntryBotConfig } from './config.js';
 import { Journal, summarise, type JournalEntry, type JournalSummary } from './journal.js';
 import { LastEntryRisk } from './risk.js';
 import { TrailArchive, TrailStore, TRAIL_WINDOWS, type WindowTrail } from './trail.js';
+import { ShadowRun, type ShadowSummary } from './shadow.js';
 import { RealisedVolatility } from './volatility.js';
 
 export interface LastEntryBotDeps {
@@ -185,6 +186,15 @@ export class LastEntryBot {
   /** Best (most locked-in) reading seen per market, for the journal. */
   private readonly memory = new Map<string, WindowMemory>();
   private readonly lastEntryAt = new Map<string, number>();
+  /**
+   * When the current intent first stood, per market, and for which side.
+   *
+   * Cleared the moment the bot stops wanting to enter, so the duration is
+   * always an *unbroken* run rather than a total across the window.
+   */
+  private readonly intentSince = new Map<string, { since: number; outcome: Outcome }>();
+  /** The alternative configuration, scored alongside but never traded. */
+  private readonly shadow: ShadowRun | null;
   private readonly fillsByMarket = new Map<string, { shares: number; cost: number; fees: number; outcome: Outcome }>();
   private readonly entries: JournalEntry[] = [];
 
@@ -217,6 +227,16 @@ export class LastEntryBot {
     this.risk = new LastEntryRisk(cfg.money, deps.clock.now());
     this.journal = new Journal(cfg.journalPath, this.log.child('journal'));
     this.trailArchive = new TrailArchive(cfg.trailPath, this.log.child('trail'));
+    this.shadow = cfg.shadow.enabled
+      ? new ShadowRun(
+          cfg.shadow.label,
+          { ...cfg.contested, ...cfg.shadow.overrides },
+          cfg.money.bankrollUsd,
+          cfg.minStableMs,
+          cfg.money,
+          deps.clock.now(),
+        )
+      : null;
     // Restored before the first window so a restart mid-session does not blank
     // the popup for every window that came before it.
     const restored = this.trailArchive.load(TRAIL_WINDOWS);
@@ -323,7 +343,7 @@ export class LastEntryBot {
         case 'pmMarket':
           this.registry.upsert(event.market);
           this.history.noteClose(event.market.closeTime);
-          this.trail.note(event.market.id, event.market.slug, event.market.closeTime);
+          this.trail.note(event.market.id, event.market.slug, event.market.openTime, event.market.closeTime);
           break;
         case 'pmBook':
           this.registry.updateBook(event.book);
@@ -402,6 +422,42 @@ export class LastEntryBot {
     return this.trail.byCloseTime(closeTime);
   }
 
+  /**
+   * Refuse an entry whose intent has not stood for `minStableMs` yet.
+   *
+   * Returns the reason to block with, or null once the view has held long
+   * enough — and updates the run as a side effect, so it must be called on
+   * every tick rather than only when an order is contemplated.
+   *
+   * The run is keyed on the intended **side**, not merely on wanting to trade.
+   * A window that flips UP → DOWN → UP has not held a view for three seconds;
+   * it has produced three views, and the last one is no better founded than
+   * the first. Treating that as a continuous run would let exactly the
+   * indecision this guards against through.
+   */
+  private settlingBlock(marketId: string, decision: EntryDecision, now: number): string | null {
+    const wanted = decision.intent?.outcome ?? null;
+    if (wanted === null) {
+      // Nothing wants to go out. Whatever gate refused already explains why, so
+      // this adds no reason of its own — but the run is over.
+      this.intentSince.delete(marketId);
+      return null;
+    }
+
+    const minMs = this.deps.config.minStableMs;
+    const run = this.intentSince.get(marketId);
+    if (!run || run.outcome !== wanted) {
+      this.intentSince.set(marketId, { since: now, outcome: wanted });
+      return minMs > 0 ? `settling ${wanted} (0.0s of ${(minMs / 1000).toFixed(1)}s)` : null;
+    }
+
+    const heldMs = now - run.since;
+    if (heldMs < minMs) {
+      return `settling ${wanted} (${(heldMs / 1000).toFixed(1)}s of ${(minMs / 1000).toFixed(1)}s)`;
+    }
+    return null;
+  }
+
   /** Price one market, and act if the window has committed. */
   private async assess(record: MarketRecord, now: number, riskBlock: string | null): Promise<WindowView> {
     const cfg = this.deps.config;
@@ -432,6 +488,14 @@ export class LastEntryBot {
       heldShares: held,
       heldOutcome,
     };
+
+    // Sampled before the strike and tracker checks below, so the chart covers
+    // the whole window — including windows the model never got a reading for,
+    // where the book is still the only record of what the market was doing.
+    if (record.book) {
+      const q = impliedPrices(record.book);
+      this.trail.price(record.market.id, now, [q.yesBid, q.yesAsk, q.noBid, q.noAsk]);
+    }
 
     if (!record.book || record.strike === null) return base;
     const prices = impliedPrices(record.book);
@@ -471,6 +535,26 @@ export class LastEntryBot {
       fees: this.fees,
       tickSize: cfg.polymarket.tickSize,
     };
+    // The shadow is fed the same inputs before the live decision is taken, so
+    // both see one identical view of the window — a shadow evaluated on a later
+    // tick would be comparing against a book that had already moved.
+    if (this.shadow) {
+      this.shadow.observe(
+        {
+          ...common,
+          config: cfg.contested,
+          sizing: {
+            bankrollUsd: cfg.money.bankrollUsd,
+            kellyFraction: cfg.money.kellyFraction,
+            maxOrderShares: cfg.contested.maxSharesPerMarket,
+          },
+          spentUsd: 0,
+        },
+        record.market.id,
+        now,
+      );
+    }
+
     // Per-window caps live on the mode's own block; `money` is the coarser
     // session-level stop applied by `LastEntryRisk` above.
     const decision =
@@ -509,8 +593,17 @@ export class LastEntryBot {
     // strategy's own verdict here would store `blockedBy: null` — "nothing
     // stopped me" — on a window where the risk gate did, and the reason would
     // be gone by the time the window resolved.
+    // Settling period, applied the same way and for the same reason: fold it in
+    // before the decision is remembered, so the journal records that the view
+    // had not stood long enough rather than `blockedBy: null`.
+    const unsettled = this.settlingBlock(record.market.id, decision, now);
+
     const effective: EntryDecision =
-      riskBlock === null ? decision : { ...decision, intent: null, blockedBy: riskBlock };
+      riskBlock !== null
+        ? { ...decision, intent: null, blockedBy: riskBlock }
+        : unsettled !== null
+          ? { ...decision, intent: null, blockedBy: unsettled }
+          : decision;
 
     this.trail.look(record.market.id, {
       ts: now,
@@ -520,20 +613,27 @@ export class LastEntryBot {
       flipMoveUsd: Number.isFinite(lock.flipMoveUsd) ? lock.flipMoveUsd : null,
       pUp: lock.pUp,
       book: prices.implied,
+      upBid: prices.yesBid,
+      upAsk: prices.yesAsk,
+      downBid: prices.noBid,
+      downAsk: prices.noAsk,
       qualified: effective.locked,
       blockedBy: effective.blockedBy,
     });
 
     this.remember(record, secondsToExpiry, lock, prices.implied, sigma, health.basisUsd, effective);
-    if (riskBlock !== null) {
-      return { ...base, lock, decision: effective, marketImplied: prices.implied };
-    }
 
-    if (decision.intent) {
+    // `effective`, never the raw decision. The two differ exactly when a gate
+    // outside the strategy refused, and sending on the raw one would trade a
+    // window the journal simultaneously recorded as blocked — the record and
+    // the position disagreeing about whether a trade happened. The risk gate
+    // used to be safe here only because it returned early a few lines above;
+    // anything added beside it inherited the bug rather than the guard.
+    if (effective.intent) {
       this.lastEntryAt.set(record.market.id, now);
-      await this.send(record, decision, now);
+      await this.send(record, effective, now);
     }
-    return { ...base, lock, decision, marketImplied: prices.implied };
+    return { ...base, lock, decision: effective, marketImplied: prices.implied };
   }
 
   /**
@@ -680,6 +780,7 @@ export class LastEntryBot {
     if (!record || record.resolved) return;
     this.registry.markResolved(marketId, winner);
     const pnl = this.portfolio.resolve(marketId, winner, ts);
+    this.shadow?.settle(marketId, winner, ts);
     this.risk.settle(pnl, ts);
     void this.deps.gateway.cancelAll(marketId);
 
@@ -763,6 +864,11 @@ export class LastEntryBot {
   }
 
   /** Resolved windows this session, oldest first. Read-only view. */
+  /** The shadow's running score, or null when none is configured. */
+  shadowSummary(): ShadowSummary | null {
+    return this.shadow?.summary() ?? null;
+  }
+
   journalEntries(): readonly JournalEntry[] {
     return this.entries;
   }

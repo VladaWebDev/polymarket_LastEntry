@@ -22,6 +22,7 @@ import type { ChartSeries } from './history.js';
 import type { LastEntryBot } from '../lastentry/bot.js';
 import { JOURNAL_VIEW_ROWS, type JournalEntry } from '../lastentry/journal.js';
 import { TRAIL_RECORD_WITHIN_SEC } from '../lastentry/trail.js';
+import type { ShadowSummary } from '../lastentry/shadow.js';
 
 /** The live window, or null when none is being priced. */
 export interface WindowPanel {
@@ -152,6 +153,14 @@ export interface DashboardPayload {
   /** Most recent resolved windows, newest first. */
   readonly journal: readonly JournalEntry[];
   /**
+   * A second configuration scored on the same windows, or null when none runs.
+   *
+   * Shown beside the live figures rather than in place of them: the comparison
+   * is the point, and a shadow reported on its own invites reading it as what
+   * the bot did.
+   */
+  readonly shadow: ShadowSummary | null;
+  /**
    * Chart history. Omitted from most frames: it changes at 1 Hz while the rest
    * of the payload changes at 4 Hz, so re-sending it every frame would be four
    * times the bytes for the same picture. The client keeps the last one it saw.
@@ -219,6 +228,7 @@ export class DashboardState {
         killed: risk.killed,
       },
       journal: journal.slice(-limit).reverse(),
+      shadow: bot.shadowSummary(),
       ...(withSeries ? { series: bot.chartSeries() } : {}),
     };
   }

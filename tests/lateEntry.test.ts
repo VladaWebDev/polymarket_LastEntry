@@ -708,6 +708,21 @@ describe('contested entry — buying the side the book abandoned', () => {
     expect(d.outcome).toBe('YES');
   });
 
+  it('caps the margin in dollars, not only in units of its own uncertainty', () => {
+    // `maxLockZ` scales with the model's sd, so a wide sd lets a large margin
+    // through while the z-score still reads "contested". Over recorded tape
+    // that leak was the single worst bucket in the run. The dollar cap is the
+    // same bound stated where an estimate cannot move it.
+    const wide = { ...tie(), marginUsd: 12, z: 0.4 };
+    const d = planContestedEntry(inputs({ lock: wide }));
+    expect(d.blockedBy).toMatch(/margin \$12/);
+    expect(d.intent).toBeNull();
+
+    // Inside the cap, the same window is tradable again.
+    const inside = { ...tie(), marginUsd: 2.5, z: 0.4 };
+    expect(planContestedEntry(inputs({ lock: inside })).blockedBy).toBeNull();
+  });
+
   it('stands down once the outcome is actually decided', () => {
     // The mirror image of the decided-outcome path: a large |z| disqualifies.
     const decided = lockInEstimate(

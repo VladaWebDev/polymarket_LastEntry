@@ -476,6 +476,79 @@ describe('LastEntryBot — end to end on a scripted window', () => {
     expect(h.bot.summary().traded).toBe(0);
   });
 
+  it('makes an entry wait until its intent has stood for minStableMs', async () => {
+    const path = (sec: number) => S0 + 120 * Math.min(1, Math.max(0, sec / 200));
+
+    const quick = build({ minStableMs: 0 });
+    await runWindow(quick, path, 0.8);
+    const a = JSON.parse(readFileSync(quick.journalPath, 'utf8').trim()) as JournalEntry;
+
+    const settled = build({ minStableMs: 3_000 });
+    await runWindow(settled, path, 0.8);
+    const b = JSON.parse(readFileSync(settled.journalPath, 'utf8').trim()) as JournalEntry;
+
+    // Both still trade — the settling period delays an entry, it does not
+    // cancel one whose view actually holds.
+    expect(a.traded).toBe(true);
+    expect(b.traded).toBe(true);
+    // ...but the settled one enters strictly later in the window.
+    expect(b.decidedAtTau as number).toBeLessThan(a.decidedAtTau as number);
+    expect((a.decidedAtTau as number) - (b.decidedAtTau as number)).toBeGreaterThanOrEqual(2.9);
+  });
+
+  it('never enters on a view that has not been held', async () => {
+    // A settling period longer than the entry band can never be satisfied, so
+    // nothing may go out — the gate has to be able to refuse, not merely delay.
+    const h = build({ minStableMs: 60_000 });
+    const path = (sec: number) => S0 + 120 * Math.min(1, Math.max(0, sec / 200));
+    await runWindow(h, path, 0.8);
+    expect(h.bot.summary().traded).toBe(0);
+    const e = JSON.parse(readFileSync(h.journalPath, 'utf8').trim()) as JournalEntry;
+    expect(e.blockedBy).toMatch(/settling/);
+    // Still scored: the model reached a view, it simply never stood long enough.
+    expect(e.modelCorrect).toBe(true);
+  });
+
+  it('scores a shadow on the same windows without ever trading it', async () => {
+    const h = build({
+      strategyMode: 'contested',
+      // A shadow that can never enter isolates the one property that matters:
+      // it must be scored on the same windows, and it must not touch the book.
+      shadow: { enabled: true, label: 'never', overrides: { minEdge: 0.99 } },
+    });
+    // A window sitting on its strike, which is what contested mode trades: a
+    // large move would be refused by the margin cap and prove nothing.
+    const path = () => S0;
+    await runWindow(h, path, 0.8);
+
+    const shadow = h.bot.shadowSummary();
+    expect(shadow).not.toBeNull();
+    expect(shadow?.label).toBe('never');
+    expect(shadow?.windows).toBeGreaterThan(0);
+    expect(shadow?.traded).toBe(0);
+    expect(shadow?.pnlUsd).toBe(0);
+    // The live side is entirely unaffected by the shadow's existence.
+    const solo = build({ strategyMode: 'contested', shadow: { enabled: false, label: '', overrides: {} } });
+    await runWindow(solo, path, 0.8);
+    expect(solo.bot.shadowSummary()).toBeNull();
+    expect(h.bot.summary().pnlUsd).toBeCloseTo(solo.bot.summary().pnlUsd, 6);
+    expect(h.bot.summary().traded).toBe(solo.bot.summary().traded);
+  });
+
+  it('lets the shadow reach a different verdict from the live strategy', async () => {
+    // Same windows, one setting apart: the shadow must be able to trade where
+    // the live side does not, or it is measuring nothing.
+    const h = build({
+      strategyMode: 'contested',
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minEdge: 0.99 },
+      shadow: { enabled: true, label: 'looser', overrides: { minEdge: 0.01 } },
+    });
+    const path = () => S0;
+    await runWindow(h, path, 0.8);
+    expect(h.bot.summary().traded).toBe(0);
+    expect(h.bot.shadowSummary()?.traded).toBeGreaterThan(0);
+  });
+
   it('stops opening positions once the risk gate trips', async () => {
     const h = build({
       money: { ...DEFAULT_LAST_ENTRY_CONFIG.money, maxDailyLossUsd: 0.01 },

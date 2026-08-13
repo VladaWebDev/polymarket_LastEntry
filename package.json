@@ -18,7 +18,8 @@
     "test:watch": "vitest",
     "coverage": "vitest run --coverage",
     "survey": "tsx src/lastentry/survey.ts",
-    "backtest": "tsx src/lastentry/backtest.ts"
+    "backtest": "tsx src/lastentry/backtest.ts",
+    "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit"
   },
   "dependencies": {
     "ws": "^8.18.0"

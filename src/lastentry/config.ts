@@ -103,6 +103,34 @@ export interface LastEntryBotConfig {
    */
   readonly twapWindowSec: number;
   /**
+   * How long the intent to enter must stand before an order is allowed out.
+   *
+   * The model re-derives its view 4x a second from a reconstructed average,
+   * and that reconstruction carries ~$1 of noise at the median and $5.90 at
+   * the 95th percentile — enough for a window to qualify on one tick and stop
+   * qualifying on the next. Without a settling period the bot acts on whichever
+   * tick happened to cross the line, which is the tick most likely to have been
+   * noise rather than signal.
+   *
+   * The clock runs on the *side* as well as the state: if the intended outcome
+   * flips, the view did not hold, and the timer restarts from zero.
+   */
+  readonly minStableMs: number;
+  /**
+   * A second contested configuration, evaluated on every tick but never traded.
+   *
+   * The overrides are merged over the live `contested` block, so the shadow
+   * differs from the live strategy in exactly the fields named here and in no
+   * others — which is what makes a difference in their results attributable to
+   * those fields rather than to two configurations that drifted apart.
+   */
+  readonly shadow: {
+    readonly enabled: boolean;
+    /** Shown on the dashboard beside the live figures. */
+    readonly label: string;
+    readonly overrides: Partial<ContestedEntryConfig>;
+  };
+  /**
    * Which series the **model** integrates as spot — the underlying the
    * settlement TWAP averages.
    *
@@ -186,6 +214,16 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
   // by scoring both candidate rules against ten resolved markets (10/10 for
   // "TWAP at close >= TWAP at open" vs 7/10 for the window-average rule).
   twapWindowSec: 30,
+  minStableMs: 3_000,
+  shadow: {
+    enabled: true,
+    // Over 71h of recorded tape this was the difference between -$2,599 and
+    // +$3,624: an unreachable surcharge for trading against the model's own
+    // margin, which forbids those entries outright. Running it as a shadow is
+    // how that gets confirmed forward rather than on the tape that suggested it.
+    label: 'with-margin only',
+    overrides: { againstMarginExtraEdge: 1 },
+  },
   spotSource: 'binance',
   tailWeight: 0.12,
   tailWidth: 2.2,
@@ -216,6 +254,7 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
     // undecided enough that the book pricing a side at 0.15 is a claim the
     // measurement does not support.
     maxLockZ: 1.2,
+    maxMarginUsd: 3,
     // Above this the standing side would need a move large enough to be
     // unlikely, and the window is not really contested.
     maxFlipMoveUsd: 40,
@@ -394,6 +433,7 @@ export function validateLastEntryConfig(cfg: LastEntryBotConfig): string[] {
       );
     }
     if (c.maxLockZ <= 0) errors.push('contested.maxLockZ must be > 0');
+    if (c.maxMarginUsd <= 0) errors.push('contested.maxMarginUsd must be > 0');
     if (c.maxFlipMoveUsd <= 0) errors.push('contested.maxFlipMoveUsd must be > 0');
     if (c.minEdge <= 0) errors.push('contested.minEdge must be > 0');
     if (c.againstMarginExtraEdge < 0) errors.push('contested.againstMarginExtraEdge must be >= 0');
@@ -422,6 +462,7 @@ export function validateLastEntryConfig(cfg: LastEntryBotConfig): string[] {
   // Past the averaging window nothing is realised, so there is no lock-in to
   // trade — only a forecast, which is a different bot.
   if (cfg.twapWindowSec <= 0) errors.push('twapWindowSec must be > 0');
+  if (cfg.minStableMs < 0) errors.push('minStableMs must be >= 0');
   if (s.maxSecondsToExpiry > cfg.twapWindowSec) {
     errors.push(
       `strategy.maxSecondsToExpiry (${s.maxSecondsToExpiry}) must be <= twapWindowSec (${cfg.twapWindowSec});` +
@@ -506,6 +547,7 @@ function sharedErrors(cfg: LastEntryBotConfig): string[] {
     );
   }
   if (cfg.twapWindowSec <= 0) errors.push('twapWindowSec must be > 0');
+  if (cfg.minStableMs < 0) errors.push('minStableMs must be >= 0');
   if (m.bankrollUsd <= 0) errors.push('money.bankrollUsd must be > 0');
   if (m.maxDailyLossUsd <= 0) errors.push('money.maxDailyLossUsd must be > 0');
   if (m.maxConsecutiveLosses <= 0) errors.push('money.maxConsecutiveLosses must be > 0');

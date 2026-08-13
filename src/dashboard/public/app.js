@@ -118,6 +118,7 @@ function render(s) {
   renderHealth(s.health);
   renderSession(s.session);
   renderJournal(s.journal);
+  renderShadow(s.shadow, s.journal);
 
   const killed = s.session.killed !== null;
   $('kill').disabled = killed;
@@ -345,31 +346,77 @@ function renderTrailChart(trail, closeTime) {
   // The axis covers what is recorded, not the whole window: the trail keeps the
   // final minute, and stretching the chart across all five would leave four
   // fifths of it blank and read as a dead feed rather than as a design choice.
-  const span = (lastPayload?.trailWindowSec ?? 60) * 1000;
-  const openTime = closeTime - span;
+  // The full window, from the venue's own open. The price series is recorded
+  // for all five minutes even though the decision trail keeps only the last
+  // one, so the chart is not limited to the entry band.
+  const bucket = (lastPayload?.bucketSeconds ?? 300) * 1000;
+  const openTime = trail.openTime ?? closeTime - bucket;
+  const span = closeTime - openTime;
   const dt = 1000;
   const n = Math.max(1, Math.round(span / dt) + 1);
-  const up = new Array(n).fill(null);
+  const blank = () => new Array(n).fill(null);
+  const up = blank();
+  const upTop = blank();
+  const upLow = blank();
+  const down = blank();
+  const downTop = blank();
+  const downLow = blank();
 
-  // Looks are throttled to ~1 Hz but not aligned to a grid, so each one is
-  // dropped into its second. Untouched cells stay null and draw as gaps —
-  // the window's early minutes have no book while the strike is still unknown.
+  const mid = (bid, ask) => {
+    const b = Number.isFinite(bid) ? bid : null;
+    const a = Number.isFinite(ask) ? ask : null;
+    if (b !== null && a !== null) return (b + a) / 2;
+    // One-sided legs are normal near the end of a window, and a leg quoted on
+    // one side only still has a price — dropping it would gap the line exactly
+    // where the bot was deciding.
+    return b ?? a;
+  };
+
+  // Samples are ~1 Hz but not aligned to a grid, so each is dropped into its
+  // second. Untouched cells stay null and draw as gaps — a gap is drawn as a
+  // gap, never as a straight line across it.
+  const put = (ts, ub, ua, db, da) => {
+    const i = Math.round((ts - openTime) / dt);
+    if (i < 0 || i >= n) return;
+    const u = mid(ub, ua);
+    const d = mid(db, da);
+    if (u === null && d === null) return;
+    up[i] = u;
+    down[i] = d;
+    upLow[i] = Number.isFinite(ub) ? ub : u;
+    upTop[i] = Number.isFinite(ua) ? ua : u;
+    downLow[i] = Number.isFinite(db) ? db : d;
+    downTop[i] = Number.isFinite(da) ? da : d;
+  };
+
+  // `prices` covers the whole window: [ts, upBid, upAsk, downBid, downAsk].
+  for (const p of trail.prices ?? []) put(p[0], p[1], p[2], p[3], p[4]);
+
+  // Trails written before the price series existed carry quotes only on their
+  // look events, and older ones only the blended `book`. Filling those in
+  // afterwards keeps archived windows chartable instead of blank; on a current
+  // window they land on cells the price series already wrote identically.
   for (const e of ev) {
-    if (e.kind !== 'look' || e.book === null || e.book === undefined) continue;
-    const i = Math.round((e.ts - openTime) / dt);
-    if (i < 0 || i >= n) continue;
-    up[i] = e.book;
+    if (e.kind !== 'look') continue;
+    if (e.upBid != null || e.upAsk != null || e.downBid != null || e.downAsk != null) {
+      put(e.ts, e.upBid, e.upAsk, e.downBid, e.downAsk);
+    } else if (e.book !== null && e.book !== undefined) {
+      const i = Math.round((e.ts - openTime) / dt);
+      // DOWN really is 1 - UP here, because a blend is all the record holds.
+      if (i >= 0 && i < n && up[i] === null) {
+        up[i] = e.book;
+        down[i] = 1 - e.book;
+      }
+    }
   }
-  const down = up.map((v) => (v === null ? null : 1 - v));
 
   const marks = [];
   for (const e of ev) {
     if (e.kind !== 'order' && e.kind !== 'fill') continue;
     if (!Number.isFinite(e.price)) continue;
-    // The price paid plots directly on that outcome's own line — a NO buy at
-    // 0.20 sits on the DOWN line, which is at 0.20 by construction. It lands
-    // slightly *above* the line because the bot pays the ask and the line is
-    // the mid, so the offset is the spread it crossed, not an error.
+    // The price paid plots on that outcome's own line, and should land on or
+    // just above it: the bot pays the ask while the line is the mid, so the
+    // offset is the spread it crossed.
     marks.push({
       t: e.ts,
       value: e.price,
@@ -379,9 +426,16 @@ function renderTrailChart(trail, closeTime) {
     });
   }
 
+  // Bid and ask are drawn thin around each mid, so the band between them is
+  // the spread that side is quoting — the cost of entering it, visible rather
+  // than inferred. Drawn before the mids so the mids sit on top.
   const lines = [
-    { values: up, color: '#38bdf8', label: 'UP (YES)', width: 1.6 },
-    { values: down, color: '#f472b6', label: 'DOWN (NO)', width: 1.6 },
+    { values: upLow, color: 'rgba(56,189,248,.35)', label: '', width: 1 },
+    { values: upTop, color: 'rgba(56,189,248,.35)', label: '', width: 1 },
+    { values: downLow, color: 'rgba(244,114,182,.35)', label: '', width: 1 },
+    { values: downTop, color: 'rgba(244,114,182,.35)', label: '', width: 1 },
+    { values: up, color: '#38bdf8', label: 'UP (YES)', width: 1.8 },
+    { values: down, color: '#f472b6', label: 'DOWN (NO)', width: 1.8 },
   ];
   drawChart(canvas, {
     t0: openTime,
@@ -390,23 +444,27 @@ function renderTrailChart(trail, closeTime) {
     tMin: openTime,
     tMax: closeTime,
     lines,
-    // Fixed to the full probability range: auto-scaling would magnify a
-    // one-cent wiggle to full height and make two windows impossible to
-    // compare, and it would hide how far from an even split the book sat.
-    yMin: 0,
-    yMax: 1,
+    // Scaled to the quotes, not pinned to 0–1.
+    //
+    // The two legs are complements, so a fixed full-range axis spends most of
+    // its height on prices the market never showed and flattens the whole
+    // window into two lines against the frame. Letting the range follow the
+    // book turns a 0.37/0.63 window into a readable chart, and the even line
+    // is kept in the scale so the axis can never drift somewhere that hides
+    // which side was favoured.
     hlines: [{ value: 0.5, color: '#2b3648', dash: [3, 3], label: 'even' }],
     marks,
     format: (v) => v.toFixed(2),
-    xLeftLabel: `${Math.round(span / 1000)}s to go`,
+    xLeftLabel: 'open',
     xRightLabel: 'close',
     emptyLabel: 'no book recorded for this window',
   });
   setHTML(
     $('trail-legend'),
     legend([
-      { color: '#38bdf8', label: 'UP (YES)' },
-      { color: '#f472b6', label: 'DOWN (NO) = 1 − UP' },
+      { color: '#38bdf8', label: 'UP (YES) mid' },
+      { color: '#f472b6', label: 'DOWN (NO) mid' },
+      { color: 'rgba(255,255,255,.35)', label: 'bid–ask each side' },
       { color: '#fbbf24', label: 'order sent' },
       { color: '#4ade80', label: 'fill' },
     ]),
@@ -627,6 +685,85 @@ function renderHealth(h) {
     chips
       .map((c) => `<span class="chip ${c.ok ? 'ok' : 'bad'}"><span class="k">${c.k}</span><span>${c.v}</span></span>`)
       .join(''),
+  );
+}
+
+/**
+ * The live strategy and its shadow, on one comparison.
+ *
+ * Both rows are scored the same way and on the same windows, so the columns are
+ * directly comparable — which is the only reason to show a shadow at all.
+ *
+ * The live row's break-even comes from the journal rather than from the session
+ * totals, because average price is a per-trade quantity: dividing session P&L
+ * by session stake would weight a $150 window the same as a $15 one.
+ */
+function renderShadow(shadow, journal) {
+  const panel = $('shadow-panel');
+  if (!shadow) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  setText($('shadow-label'), `— ${shadow.label}`);
+
+  const traded = (journal ?? []).filter((e) => e.traded && e.shares > 0 && e.avgPrice);
+  const liveWins = traded.filter((e) => e.tradedSideWon === true).length;
+  const liveLosses = traded.filter((e) => e.tradedSideWon === false).length;
+  const liveScored = liveWins + liveLosses;
+  const liveStake = traded.reduce((a, e) => a + e.avgPrice * e.shares, 0);
+  const liveShares = traded.reduce((a, e) => a + e.shares, 0);
+  const livePnl = traded.reduce((a, e) => a + (e.pnlUsd ?? 0), 0);
+
+  const rows = [
+    {
+      name: 'live',
+      traded: traded.length,
+      wins: liveWins,
+      losses: liveLosses,
+      winRate: liveScored > 0 ? liveWins / liveScored : null,
+      breakEven: liveShares > 0 ? liveStake / liveShares : null,
+      pnl: livePnl,
+    },
+    {
+      name: shadow.label,
+      traded: shadow.traded,
+      wins: shadow.wins,
+      losses: shadow.losses,
+      winRate: shadow.winRate,
+      breakEven: shadow.avgPrice,
+      pnl: shadow.pnlUsd,
+    },
+  ];
+
+  setHTML(
+    $('shadow-body'),
+    rows
+      .map((r) => {
+        // In contested mode the price paid *is* the accuracy the position must
+        // beat, so the edge is the one number that says whether it is working.
+        const edge = r.winRate === null || r.breakEven === null ? null : r.winRate - r.breakEven;
+        const cls = (v) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
+        return (
+          `<tr><td>${r.name}</td>` +
+          `<td class="num">${r.traded}</td>` +
+          `<td class="num">${r.wins}W / ${r.losses}L</td>` +
+          `<td class="num">${pct(r.winRate, 1)}</td>` +
+          `<td class="num">${pct(r.breakEven, 1)}</td>` +
+          `<td class="num ${edge === null ? '' : cls(edge)}">${
+            edge === null ? '—' : `${edge > 0 ? '+' : ''}${(edge * 100).toFixed(1)} pts`
+          }</td>` +
+          `<td class="num ${cls(r.pnl)}">${usd(r.pnl)}</td></tr>`
+        );
+      })
+      .join(''),
+  );
+
+  setText(
+    $('shadow-note'),
+    'The shadow never trades: it is scored on the same windows with ' +
+      `${shadow.label} and fills in full at its own limit, so it is flattered ` +
+      'by the spread the live side actually crosses. Treat a small lead as noise.',
   );
 }
 

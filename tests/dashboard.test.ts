@@ -353,7 +353,7 @@ describe('per-window decision trail', () => {
 
   it('throttles routine looks but never drops an action', () => {
     const t = new TrailStore(4, 100, 1_000);
-    t.note('m', 's', 300_000);
+    t.note('m', 's', 300_000 - 300_000, 300_000);
     expect(t.look('m', ev(0, 'look'))).toBe(true);
     // Three more looks inside the same second are sampled away.
     expect(t.look('m', ev(200, 'look'))).toBe(false);
@@ -370,14 +370,14 @@ describe('per-window decision trail', () => {
     // The next window is registered before it opens. "No events yet" and "never
     // heard of it" are different answers and the UI says different things.
     const t = new TrailStore();
-    t.note('future', 'slug', 9_000);
+    t.note('future', 'slug', 9_000 - 300_000, 9_000);
     expect(t.byCloseTime(9_000)?.events).toEqual([]);
     expect(t.byCloseTime(1)).toBeNull();
   });
 
   it('finds a trail by close time, the way the dashboard identifies a window', () => {
     const t = new TrailStore();
-    t.note('m1', 'slug-1', 1_000);
+    t.note('m1', 'slug-1', 1_000 - 300_000, 1_000);
     t.action('m1', ev(0, 'order'));
     expect(t.byCloseTime(1_000)?.slug).toBe('slug-1');
     expect(t.byCloseTime(9_999)).toBeNull();
@@ -386,7 +386,7 @@ describe('per-window decision trail', () => {
   it('drops the oldest windows, keeping the recent past', () => {
     const t = new TrailStore(2, 100, 1_000);
     for (const [id, close] of [['a', 1], ['b', 2], ['c', 3]] as [string, number][]) {
-      t.note(id, id, close);
+      t.note(id, id, close - 300_000, close);
       t.action(id, ev(0, 'order'));
     }
     expect(t.byCloseTime(1)).toBeNull();
@@ -396,7 +396,7 @@ describe('per-window decision trail', () => {
 
   it('trims from the front, because the decisions are at the end', () => {
     const t = new TrailStore(4, 3, 0);
-    t.note('m', 's', 1);
+    t.note('m', 's', 1 - 300_000, 1);
     for (let i = 0; i < 5; i++) t.action('m', { ts: i, tau: i, kind: 'look' });
     const evs = t.get('m')?.events ?? [];
     expect(evs).toHaveLength(3);
@@ -409,7 +409,7 @@ describe('the trail endpoint', () => {
     const clock = new ManualClock(1_000);
     const bot = buildBot(clock);
     const store = new TrailStore();
-    store.note('m', 'slug', 5_000);
+    store.note('m', 'slug', 5_000 - 300_000, 5_000);
     store.action('m', { ts: 1, tau: 10, kind: 'order', outcome: 'NO', price: 0.2, shares: 50 });
     const server = new DashboardServer({
       config: { enabled: true, host: '127.0.0.1', port: 0, pushIntervalMs: 250 },
@@ -434,7 +434,7 @@ describe('the trail endpoint', () => {
 describe('the trail records only the last minute', () => {
   it('drops routine looks from before the entry band', () => {
     const store = new TrailStore();
-    store.note('m', 'slug', 300_000);
+    store.note('m', 'slug', 300_000 - 300_000, 300_000);
     // 4 minutes out: nothing can be decided, so nothing is worth explaining.
     expect(store.look('m', { ts: 60_000, tau: 240, kind: 'look', book: 0.5 })).toBe(false);
     expect(store.look('m', { ts: 239_000, tau: 61, kind: 'look', book: 0.5 })).toBe(false);
@@ -445,7 +445,7 @@ describe('the trail records only the last minute', () => {
 
   it('never drops an action, whenever it happened', () => {
     const store = new TrailStore();
-    store.note('m', 'slug', 300_000);
+    store.note('m', 'slug', 300_000 - 300_000, 300_000);
     // Actions are exempt from both the window and the throttle: each happened
     // exactly once, and a sampling rule that loses one leaves a hole nothing
     // else can fill.
@@ -456,13 +456,60 @@ describe('the trail records only the last minute', () => {
 
   it('does not let a dropped look consume the 1 Hz slot', () => {
     const store = new TrailStore();
-    store.note('m', 'slug', 300_000);
+    store.note('m', 'slug', 300_000 - 300_000, 300_000);
     store.look('m', { ts: 240_500, tau: 59.5, kind: 'look', book: 0.4 });
     // An out-of-band look 100ms later must not have reset the throttle clock,
     // but must also not be recorded itself.
     expect(store.look('m', { ts: 240_600, tau: 59.4, kind: 'look', book: 0.4 })).toBe(false);
     expect(store.look('m', { ts: 241_600, tau: 58.4, kind: 'look', book: 0.4 })).toBe(true);
     expect(store.get('m')?.events).toHaveLength(2);
+  });
+});
+
+describe('the price series covers the whole window, not just the entry band', () => {
+  it('records the book for all five minutes while events stay in the last one', () => {
+    const store = new TrailStore();
+    const CLOSE = 300_000;
+    store.note('m', 'slug', CLOSE - 300_000, CLOSE);
+    for (let s = 300; s >= 0; s--) {
+      const ts = CLOSE - s * 1000;
+      store.price('m', ts, [0.4, 0.41, 0.59, 0.6]);
+      store.look('m', { ts, tau: s, kind: 'look', book: 0.405 });
+    }
+    const t = store.byCloseTime(CLOSE);
+    // Events are trimmed to the last minute; prices are not.
+    expect(t?.events.length).toBeLessThanOrEqual(62);
+    expect(t?.prices.length).toBeGreaterThan(290);
+    // The series must reach back to the open, or the chart cannot draw it.
+    expect(t?.prices[0]?.[0]).toBeLessThanOrEqual(CLOSE - 295_000);
+    expect(t?.openTime).toBe(0);
+  });
+
+  it('records the book before the model has any reading', () => {
+    // `look` needs a lock, so a window whose strike never resolved has no
+    // events at all — but its book still existed and is what the chart draws.
+    const store = new TrailStore();
+    store.note('m', 'slug', 0, 300_000);
+    store.price('m', 1_000, [0.2, 0.21, 0.79, 0.8]);
+    const t = store.byCloseTime(300_000);
+    expect(t?.events).toHaveLength(0);
+    expect(t?.prices).toHaveLength(1);
+    expect(t?.prices[0]).toEqual([1_000, 0.2, 0.21, 0.79, 0.8]);
+  });
+
+  it('carries the price series through disk', () => {
+    const path = `/tmp/le-prices-${process.pid}.jsonl`;
+    const archive = new TrailArchive(path);
+    const store = new TrailStore();
+    store.note('m', 'slug', 0, 300_000);
+    store.price('m', 1_000, [0.2, 0.21, 0.79, 0.8]);
+    store.price('m', 2_000, [0.22, 0.23, 0.77, 0.78]);
+    archive.append(store.get('m')!);
+    const back = new TrailStore();
+    for (const t of archive.load(TRAIL_WINDOWS)) back.restore(t);
+    expect(back.byCloseTime(300_000)?.prices).toHaveLength(2);
+    expect(back.byCloseTime(300_000)?.openTime).toBe(0);
+    unlinkSync(path);
   });
 });
 
@@ -479,7 +526,7 @@ describe('trails survive a restart', () => {
   it('round-trips a window through disk', () => {
     const archive = new TrailArchive(path);
     const store = new TrailStore();
-    store.note('m1', 'btc-updown-5m-1', 300_000);
+    store.note('m1', 'btc-updown-5m-1', 300_000 - 300_000, 300_000);
     store.look('m1', { ts: 250_000, tau: 50, kind: 'look', book: 0.35, marginUsd: -1.2 });
     store.action('m1', { ts: 297_000, tau: 3, kind: 'fill', outcome: 'NO', price: 0.31, shares: 40 });
     store.action('m1', { ts: 300_000, tau: 0, kind: 'settle', winner: 'NO', pnlUsd: 27.6 });
@@ -499,7 +546,7 @@ describe('trails survive a restart', () => {
   it('survives a half-written final line from a hard kill', () => {
     const archive = new TrailArchive(path);
     const store = new TrailStore();
-    store.note('m1', 'slug', 300_000);
+    store.note('m1', 'slug', 300_000 - 300_000, 300_000);
     store.action('m1', { ts: 1, tau: 0, kind: 'settle', winner: 'YES' });
     archive.append(store.get('m1')!);
     appendFileSync(path, '{"marketId":"m2","events":[{"ts":1,', 'utf8');
@@ -523,7 +570,7 @@ describe('trails survive a restart', () => {
       book: 0.3,
     }));
     const store = new TrailStore();
-    store.restore({ marketId: 'm1', slug: 's', closeTime: 300_000, events });
+    store.restore({ marketId: 'm1', slug: 's', openTime: 0, closeTime: 300_000, events, prices: [] });
     expect(store.byCloseTime(300_000)?.events).toHaveLength(20);
   });
 });
@@ -539,7 +586,7 @@ describe('every clickable journal row can actually be opened', () => {
     // Register more windows than the page will ever show, oldest first.
     for (let i = 0; i < JOURNAL_VIEW_ROWS + 4; i++) {
       const id = `m${i}`;
-      store.note(id, `slug-${i}`, CLOSE + i * STEP);
+      store.note(id, `slug-${i}`, CLOSE + i * STEP - 300_000, CLOSE + i * STEP);
       store.look(id, { ts: CLOSE + i * STEP - 1_000, tau: 1, kind: 'look', book: 0.3 });
     }
     // The newest JOURNAL_VIEW_ROWS windows are exactly what the page lists.
@@ -555,7 +602,7 @@ describe('every clickable journal row can actually be opened', () => {
     const CLOSE = 1_786_000_000_000;
     const STEP = 300_000;
     for (let i = 0; i < JOURNAL_VIEW_ROWS + 50; i++) {
-      store.note(`m${i}`, `slug-${i}`, CLOSE + i * STEP);
+      store.note(`m${i}`, `slug-${i}`, CLOSE + i * STEP - 300_000, CLOSE + i * STEP);
     }
     // The oldest are gone; the buffer is bounded, not unbounded.
     expect(store.byCloseTime(CLOSE)).toBeNull();

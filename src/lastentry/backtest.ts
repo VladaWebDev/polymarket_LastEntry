@@ -112,6 +112,8 @@ async function main(): Promise<void> {
     // corrupt the record of what the bot actually did with money.
     journalPath: join(dir, 'journal.jsonl'),
     trailPath: join(dir, 'trails.jsonl'),
+    shadowPath: join(dir, 'shadow.jsonl'),
+    shadowTrailPath: join(dir, 'shadow-trails.jsonl'),
     dashboard: { enabled: false },
     // Not contacted — the replay supplies every event — but the config refuses
     // to load without them.
@@ -263,9 +265,10 @@ function report(entries: readonly JournalEntry[], stats: ReplayStats): void {
   line(`  ── money ───────────────────────────────────────────────`);
   line(`  staked                  : $${staked.toFixed(2)}`);
   line(`  fees                    : $${s.feesUsd.toFixed(2)}`);
-  line(`  net P&L                 : ${s.pnlUsd < 0 ? '−' : '+'}$${Math.abs(s.pnlUsd).toFixed(2)}`);
-  line(`  return on stake         : ${staked > 0 ? ((s.pnlUsd / staked) * 100).toFixed(1) : '—'}%`);
-  line(`  per window traded       : ${s.pnlUsd < 0 ? '−' : '+'}$${Math.abs(s.pnlUsd / traded.length).toFixed(2)}`);
+  line(`  gross P&L               : ${s.pnlUsd < 0 ? '−' : '+'}$${Math.abs(s.pnlUsd).toFixed(2)}`);
+  line(`  net P&L (after fees)    : ${s.netPnlUsd < 0 ? '−' : '+'}$${Math.abs(s.netPnlUsd).toFixed(2)}`);
+  line(`  return on stake         : ${staked > 0 ? ((s.netPnlUsd / staked) * 100).toFixed(1) : '—'}%`);
+  line(`  per window traded       : ${s.netPnlUsd < 0 ? '−' : '+'}$${Math.abs(s.netPnlUsd / traded.length).toFixed(2)}`);
   line();
 
   // A win rate on a handful of trades says almost nothing, and the interval is

@@ -22,7 +22,7 @@ import type { ChartSeries } from './history.js';
 import type { LastEntryBot } from '../lastentry/bot.js';
 import { JOURNAL_VIEW_ROWS, type JournalEntry } from '../lastentry/journal.js';
 import { TRAIL_RECORD_WITHIN_SEC } from '../lastentry/trail.js';
-import type { ShadowSummary } from '../lastentry/shadow.js';
+import type { ShadowSummary, ShadowWindow } from '../lastentry/shadow.js';
 
 /** The live window, or null when none is being priced. */
 export interface WindowPanel {
@@ -161,6 +161,30 @@ export interface DashboardPayload {
    */
   readonly shadow: ShadowSummary | null;
   /**
+   * What the trading side is actually doing, for the comparison table.
+   *
+   * "live" only says which one spends money; once the strategy can be
+   * inverted, that is not enough to tell the two rows apart.
+   */
+  readonly liveLabel: string;
+  /**
+   * The live side's totals over every resolved window on file.
+   *
+   * The comparison table used the snapshot's journal, which is capped at
+   * `JOURNAL_VIEW_ROWS` — so the live row was computed over the most recent 60
+   * windows while the shadow reported its whole history. Two different
+   * denominators in one table, read as though they were the same.
+   */
+  readonly liveTotals: ReturnType<LastEntryBot['liveTotals']>;
+  /**
+   * The shadow's result per window, aligned with `journal` by close time.
+   *
+   * Sent alongside rather than merged into the journal rows: the journal is the
+   * record of what the bot actually did with money, and folding a hypothetical
+   * into it would make the two indistinguishable to anything reading it later.
+   */
+  readonly shadowWindows: readonly ShadowWindow[];
+  /**
    * Chart history. Omitted from most frames: it changes at 1 Hz while the rest
    * of the payload changes at 4 Hz, so re-sending it every frame would be four
    * times the bytes for the same picture. The client keeps the last one it saw.
@@ -176,6 +200,8 @@ export interface DashboardStateDeps {
   readonly bucketSeconds: number;
   readonly twapWindowSec: number;
   readonly mode: string;
+  /** @see DashboardPayload.liveLabel */
+  readonly liveLabel?: string;
 }
 
 export class DashboardState {
@@ -217,7 +243,7 @@ export class DashboardState {
         traded: summary.traded,
         wins: summary.wins,
         losses: summary.losses,
-        pnlUsd: summary.pnlUsd,
+        pnlUsd: summary.netPnlUsd,
         feesUsd: summary.feesUsd,
         modelAccuracy: summary.modelAccuracy,
         lockedWindows: summary.lockedWindows,
@@ -228,7 +254,10 @@ export class DashboardState {
         killed: risk.killed,
       },
       journal: journal.slice(-limit).reverse(),
+      liveLabel: this.deps.liveLabel ?? 'live',
+      liveTotals: bot.liveTotals(),
       shadow: bot.shadowSummary(),
+      shadowWindows: bot.shadowWindows(limit),
       ...(withSeries ? { series: bot.chartSeries() } : {}),
     };
   }

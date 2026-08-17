@@ -117,7 +117,18 @@ function render(s) {
   renderWindow(s.window, s.entryWindow);
   renderHealth(s.health);
   renderSession(s.session);
-  renderJournal(s.journal);
+  // Only the newest page follows the snapshot; a reader on page 3 stays there.
+  if (journalPage === 0) {
+    journalRows = s.journal;
+    renderJournal(s.journal, s.shadowWindows);
+  }
+  // The total comes from the file, so it is asked for only when a window
+  // resolves — never on the 4 Hz frame, which would re-read the journal
+  // hundreds of times for a number that changes every five minutes.
+  if (s.journal.length !== lastJournalLen) {
+    lastJournalLen = s.journal.length;
+    void refreshJournalTotal();
+  }
   renderShadow(s.shadow, s.journal);
 
   const killed = s.session.killed !== null;
@@ -269,7 +280,8 @@ async function openTrail(closeTime) {
       return;
     }
     const trail = await res.json();
-    renderTrail(trail);
+    lastTrailPayload = trail;
+    showTrailSide(trailSide);
     // After the table: the canvas is only measurable once the modal is shown
     // and laid out, and a zero-height canvas draws nothing.
     renderTrailChart(trail, closeTime);
@@ -287,7 +299,11 @@ async function openTrail(closeTime) {
  * the model had said at the moment it decided.
  */
 function renderTrailSummary(closeTime) {
-  const j = (lastPayload?.journal ?? []).find((e) => e.closeTime === closeTime);
+  // Searched in the rows actually on screen first: on an older page the
+  // snapshot no longer carries that window.
+  const j =
+    journalRows.find((e) => e.closeTime === closeTime) ??
+    (lastPayload?.journal ?? []).find((e) => e.closeTime === closeTime);
   if (!j) {
     setHTML($('trail-summary'), '');
     return;
@@ -411,6 +427,21 @@ function renderTrailChart(trail, closeTime) {
   }
 
   const marks = [];
+  // The shadow's entries, drawn first so a live fill on the same tick sits on
+  // top. Squares rather than circles: the two strategies buy opposite legs, so
+  // the marks land on different lines and shape is what tells them apart when
+  // one is scrolled out of view.
+  for (const f of trail.shadowFills ?? []) {
+    if (!Number.isFinite(f.price)) continue;
+    marks.push({
+      t: f.ts,
+      value: f.price,
+      color: '#c792ea',
+      r: 3.5,
+      square: true,
+      label: `${f.outcome === 'YES' ? 'UP' : 'DOWN'} ${f.price.toFixed(2)}`,
+    });
+  }
   for (const e of ev) {
     if (e.kind !== 'order' && e.kind !== 'fill') continue;
     if (!Number.isFinite(e.price)) continue;
@@ -465,11 +496,46 @@ function renderTrailChart(trail, closeTime) {
       { color: '#38bdf8', label: 'UP (YES) mid' },
       { color: '#f472b6', label: 'DOWN (NO) mid' },
       { color: 'rgba(255,255,255,.35)', label: 'bid–ask each side' },
-      { color: '#fbbf24', label: 'order sent' },
-      { color: '#4ade80', label: 'fill' },
+      { color: '#fbbf24', label: 'live order' },
+      { color: '#4ade80', label: 'live fill' },
+      { color: '#c792ea', label: 'shadow entry' },
     ]),
   );
 }
+
+/**
+ * The trail payload for the window being inspected, and which side is shown.
+ *
+ * Kept so the tabs can switch between them without re-fetching: both trails
+ * arrive together, and a refetch on every click would make the popup feel
+ * like it was loading rather than toggling.
+ */
+let lastTrailPayload = null;
+let trailSide = 'live';
+
+function showTrailSide(side) {
+  trailSide = side;
+  $('tab-live').classList.toggle('on', side === 'live');
+  $('tab-shadow').classList.toggle('on', side === 'shadow');
+  const p = lastTrailPayload;
+  if (!p) return;
+  const t = side === 'shadow' ? p.shadowTrail : p;
+  if (side === 'shadow' && !t) {
+    setHTML($('trail-body'), '<tr class="empty"><td colspan="7">No shadow trail for this window — it ran before the shadow kept one, or the shadow never saw it.</td></tr>');
+    setText($('trail-tab-note'), '');
+    return;
+  }
+  setText(
+    $('trail-tab-note'),
+    side === 'shadow'
+      ? 'what the alternative configuration decided, tick by tick — it never traded'
+      : 'what the bot actually did with money',
+  );
+  renderTrail(t ?? { events: [] });
+}
+
+$('tab-live').addEventListener('click', () => showTrailSide('live'));
+$('tab-shadow').addEventListener('click', () => showTrailSide('shadow'));
 
 function renderTrail(trail) {
   const ev = trail.events ?? [];
@@ -707,23 +773,32 @@ function renderShadow(shadow, journal) {
   panel.hidden = false;
   setText($('shadow-label'), `— ${shadow.label}`);
 
-  const traded = (journal ?? []).filter((e) => e.traded && e.shares > 0 && e.avgPrice);
-  const liveWins = traded.filter((e) => e.tradedSideWon === true).length;
-  const liveLosses = traded.filter((e) => e.tradedSideWon === false).length;
-  const liveScored = liveWins + liveLosses;
-  const liveStake = traded.reduce((a, e) => a + e.avgPrice * e.shares, 0);
-  const liveShares = traded.reduce((a, e) => a + e.shares, 0);
-  const livePnl = traded.reduce((a, e) => a + (e.pnlUsd ?? 0), 0);
+  // Taken from the server's full-journal totals rather than from the snapshot's
+  // journal: that list is capped at 60 rows, so the live row was computed over
+  // a different window set than the shadow sitting beside it. Net of fees on
+  // both sides — the journal stores resolution P&L gross and the fee
+  // separately, so a raw sum would show the live side its winnings without its
+  // costs.
+  const lt = lastPayload?.liveTotals ?? {
+    trades: 0, wins: 0, losses: 0, shares: 0, stakedUsd: 0, feesUsd: 0,
+    netPnlUsd: 0, avgPrice: null, winRate: null,
+  };
 
+  // The live row is named for what it *does*, not for the fact that it trades.
+  // "live" alone was ambiguous the moment the strategy could be inverted: the
+  // word means "whichever one is trading", and that changed underneath the
+  // label once already.
+  const liveName = lastPayload?.liveLabel ?? 'live';
   const rows = [
     {
-      name: 'live',
-      traded: traded.length,
-      wins: liveWins,
-      losses: liveLosses,
-      winRate: liveScored > 0 ? liveWins / liveScored : null,
-      breakEven: liveShares > 0 ? liveStake / liveShares : null,
-      pnl: livePnl,
+      name: liveName,
+      traded: lt.trades,
+      wins: lt.wins,
+      losses: lt.losses,
+      winRate: lt.winRate,
+      breakEven: lt.avgPrice,
+      fees: lt.feesUsd,
+      pnl: lt.netPnlUsd,
     },
     {
       name: shadow.label,
@@ -732,6 +807,7 @@ function renderShadow(shadow, journal) {
       losses: shadow.losses,
       winRate: shadow.winRate,
       breakEven: shadow.avgPrice,
+      fees: shadow.feesUsd,
       pnl: shadow.pnlUsd,
     },
   ];
@@ -753,6 +829,7 @@ function renderShadow(shadow, journal) {
           `<td class="num ${edge === null ? '' : cls(edge)}">${
             edge === null ? '—' : `${edge > 0 ? '+' : ''}${(edge * 100).toFixed(1)} pts`
           }</td>` +
+          `<td class="num">${usd(r.fees)}</td>` +
           `<td class="num ${cls(r.pnl)}">${usd(r.pnl)}</td></tr>`
         );
       })
@@ -761,7 +838,8 @@ function renderShadow(shadow, journal) {
 
   setText(
     $('shadow-note'),
-    'The shadow never trades: it is scored on the same windows with ' +
+    `Both rows cover every resolved window on file (${lt.trades} live trades, ${shadow.traded} shadow). ` +
+      'The shadow never trades: it is scored on the same windows with ' +
       `${shadow.label} and fills in full at its own limit, so it is flattered ` +
       'by the spread the live side actually crosses. Treat a small lead as noise.',
   );
@@ -772,8 +850,12 @@ function renderSession(s) {
   const stats = [
     { label: 'windows', value: `${s.traded}/${s.windows}`, cls: '' },
     { label: 'record', value: `${s.wins}W / ${s.losses}L`, cls: '' },
-    { label: 'P&L', value: usd(s.pnlUsd), cls: s.pnlUsd > 0 ? 'pos' : s.pnlUsd < 0 ? 'neg' : '' },
-    { label: 'fees', value: usd(s.feesUsd), cls: '' },
+    // Gross, fees and net together. `pnlUsd` is already net; showing it beside
+    // a fee figure without saying so is what let a gross number be read as net
+    // for as long as it was.
+    { label: 'gross P&L', value: usd(s.pnlUsd + s.feesUsd), cls: '' },
+    { label: 'fees paid', value: `−${usd(s.feesUsd).replace('−', '')}`, cls: s.feesUsd > 0 ? 'neg' : '' },
+    { label: 'P&L after fees', value: usd(s.pnlUsd), cls: s.pnlUsd > 0 ? 'pos' : s.pnlUsd < 0 ? 'neg' : '' },
     { label: 'equity', value: usd(s.equityUsd), cls: '' },
     { label: `model (${s.lockedWindows})`, value: acc === null ? '—' : pct(acc, 1), cls: '' },
     { label: 'loss streak', value: String(s.consecutiveLosses), cls: s.consecutiveLosses > 0 ? 'neg' : '' },
@@ -793,15 +875,94 @@ function renderSession(s) {
   setText($('breakeven'),
     s.traded === 0
       ? 'No fills yet. Model accuracy is scored over every window the model committed on, traded or not.'
-      : 'Entries fill near 0.90, so break-even accuracy is roughly the entry price — not 50%.');
+      : `Settlement pays gross; the venue's fee (shares × 0.07 × p × (1−p)) is charged at fill. ` +
+        `${usd(s.pnlUsd + s.feesUsd)} gross − ${usd(s.feesUsd)} fees = ${usd(s.pnlUsd)} net, over ${s.traded} traded windows. ` +
+        'Break-even accuracy is roughly the entry price, not 50%.');
 }
 
-function renderJournal(rows) {
-  const body = $('journal-body');
-  if (!rows.length) {
-    setHTML(body, '<tr class="empty"><td colspan="11">No window has resolved yet.</td></tr>');
+/**
+ * Which page of the journal the table is showing, and the rows on it.
+ *
+ * Page 0 comes from the snapshot so it updates as windows resolve. Any other
+ * page is fetched and then left alone — re-rendering it from the snapshot on
+ * the next frame would throw the reader back to the newest rows mid-scroll.
+ */
+let journalPage = 0;
+let journalTotal = 0;
+let journalRows = [];
+let lastJournalLen = -1;
+const JOURNAL_PAGE_SIZE = 60;
+
+/** Ask the file how many windows exist, so the pager knows its bounds. */
+async function refreshJournalTotal() {
+  const qs = new URLSearchParams({ offset: '0', limit: '1' });
+  if (TOKEN) qs.set('token', TOKEN);
+  try {
+    const res = await fetch(`/api/journal?${qs}`);
+    if (!res.ok) return;
+    const body = await res.json();
+    journalTotal = body.total ?? 0;
+    renderPager();
+  } catch {
+    /* the pager keeps its last known bounds */
+  }
+}
+
+function renderPager() {
+  const pages = Math.max(1, Math.ceil(journalTotal / JOURNAL_PAGE_SIZE));
+  const from = journalPage * JOURNAL_PAGE_SIZE;
+  setText(
+    $('jrn-page'),
+    journalTotal === 0
+      ? 'no windows yet'
+      : `${from + 1}–${Math.min(from + JOURNAL_PAGE_SIZE, journalTotal)} of ${journalTotal}`,
+  );
+  $('jrn-first').disabled = journalPage === 0;
+  $('jrn-prev').disabled = journalPage === 0;
+  $('jrn-next').disabled = journalPage >= pages - 1;
+}
+
+async function gotoJournalPage(page) {
+  journalPage = Math.max(0, page);
+  if (journalPage === 0) {
+    // Back on the live page: the next snapshot repaints it.
+    journalRows = lastPayload?.journal ?? [];
+    journalTotal = Math.max(journalTotal, journalRows.length);
+    renderJournal(journalRows, lastPayload?.shadowWindows);
+    renderPager();
     return;
   }
+  const qs = new URLSearchParams({ offset: String(journalPage * JOURNAL_PAGE_SIZE), limit: String(JOURNAL_PAGE_SIZE) });
+  if (TOKEN) qs.set('token', TOKEN);
+  try {
+    const res = await fetch(`/api/journal?${qs}`);
+    if (!res.ok) return;
+    const body = await res.json();
+    journalRows = body.rows ?? [];
+    journalTotal = body.total ?? journalRows.length;
+    // Older pages carry no shadow rows: those live in memory for the recent
+    // windows only, so the columns show "—" rather than a stale match.
+    renderJournal(journalRows, []);
+    renderPager();
+  } catch {
+    /* leave the page as it is rather than blanking it */
+  }
+}
+
+$('jrn-first').addEventListener('click', () => void gotoJournalPage(0));
+$('jrn-prev').addEventListener('click', () => void gotoJournalPage(journalPage - 1));
+$('jrn-next').addEventListener('click', () => void gotoJournalPage(journalPage + 1));
+
+function renderJournal(rows, shadowWindows) {
+  const body = $('journal-body');
+  if (!rows.length) {
+    setHTML(body, '<tr class="empty"><td colspan="13">No window has resolved yet.</td></tr>');
+    return;
+  }
+  // Matched by close time, which is how both sides identify a window. A row
+  // with no match shows "—" rather than a blank: the shadow having no opinion
+  // and the shadow having declined are different things.
+  const byClose = new Map((shadowWindows ?? []).map((w) => [w.closeTime, w]));
   setHTML(body, rows
     .map((e) => {
       const called = e.pUp === null ? '—' : e.pUp >= 0.5 ? 'UP' : 'DOWN';
@@ -811,8 +972,26 @@ function renderJournal(rows) {
         e.modelCorrect === null ? '<span class="muted">—</span>'
           : e.modelCorrect ? '<span class="tick">✓</span>'
           : '<span class="cross">✕</span>';
-      const pnlCls = e.pnlUsd > 0 ? 'tick' : e.pnlUsd < 0 ? 'cross' : 'muted';
-      const note = e.traded ? `${e.shares} @ ${e.avgPrice === null ? '—' : e.avgPrice.toFixed(2)}` : (e.blockedBy ?? '');
+      const net = e.pnlUsd - (e.feesUsd ?? 0);
+      const pnlCls = net > 0 ? 'tick' : net < 0 ? 'cross' : 'muted';
+      const note = e.traded
+        ? `${e.shares} @ ${e.avgPrice === null ? '—' : e.avgPrice.toFixed(2)} · fee ${usd(e.feesUsd ?? 0)}`
+        : (e.blockedBy ?? '');
+
+      const sw = byClose.get(e.closeTime);
+      let shadowCell = '<span class="muted">—</span>';
+      let shadowPnl = '<span class="muted">—</span>';
+      if (sw && sw.traded) {
+        const tick = sw.won === null ? '' : sw.won ? ' <span class="tick">✓</span>' : ' <span class="cross">✕</span>';
+        const side = sw.outcome === 'YES' ? 'UP' : 'DOWN';
+        shadowCell = `<span class="tag ${sw.outcome === 'YES' ? 'up' : 'down'}">${side}</span> ` +
+          `${sw.avgPrice === null ? '' : sw.avgPrice.toFixed(2)}${tick}`;
+        shadowPnl = `<span class="${sw.pnlUsd > 0 ? 'tick' : sw.pnlUsd < 0 ? 'cross' : 'muted'}">${usd(sw.pnlUsd)}</span>`;
+      } else if (sw) {
+        // It saw the window and stood down; saying why is the whole point of
+        // showing a row the shadow did not trade.
+        shadowCell = `<span class="muted">${escapeHtml(sw.blockedBy ?? 'no entry')}</span>`;
+      }
       return `<tr class="pick" data-close="${e.closeTime}">
         <td class="muted">${etTime(e.closeTime - 300_000)}-${etTime(e.closeTime)}</td>
         <td>${e.decidedAtTau === null ? '—' : e.decidedAtTau.toFixed(1) + 's'}</td>
@@ -823,7 +1002,9 @@ function renderJournal(rows) {
         <td class="num">${pct(e.marketImplied, 0)}</td>
         <td>${calledTag}</td>
         <td>${winner} ${mark}</td>
-        <td class="num ${pnlCls}">${e.traded ? usd(e.pnlUsd) : '—'}</td>
+        <td class="num ${pnlCls}">${e.traded ? usd(e.pnlUsd - (e.feesUsd ?? 0)) : '—'}</td>
+        <td class="shadow-col">${shadowCell}</td>
+        <td class="num shadow-col">${shadowPnl}</td>
         <td class="muted">${escapeHtml(note)}</td>
       </tr>`;
     })

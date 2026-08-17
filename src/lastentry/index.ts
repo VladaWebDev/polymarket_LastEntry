@@ -26,12 +26,13 @@ import { CompositeFeed } from '../data/tape.js';
 
 import type { MarketRegistry } from '../data/marketRegistry.js';
 import { ClobGateway } from '../execution/clobGateway.js';
+import { createClobSigner } from '../execution/clobSigner.js';
 import { PaperGateway } from '../execution/paperGateway.js';
 import type { ExchangeGateway } from '../execution/types.js';
 import { DashboardServer } from '../dashboard/server.js';
 import { DashboardState } from '../dashboard/state.js';
 import { LastEntryBot, SPOT_SOURCE } from './bot.js';
-import { loadLastEntryConfig, type LastEntryBotConfig } from './config.js';
+import { liveModeBlockers, loadLastEntryConfig, type LastEntryBotConfig } from './config.js';
 
 function parseArgs(argv: readonly string[]): Record<string, string | boolean> {
   const out: Record<string, string | boolean> = {};
@@ -60,6 +61,11 @@ async function main(): Promise<void> {
   const config = loadLastEntryConfig({
     ...fileOverrides,
     ...(typeof args['mode'] === 'string' ? { mode: args['mode'] as LastEntryBotConfig['mode'] } : {}),
+    // Only ever from the command line or the environment, never from a config
+    // file: a stale file must not be able to authorise spending on its own.
+    ...(args['confirm-live'] === true || process.env['LE_CONFIRM_LIVE'] === '1'
+      ? { liveConfirmed: true }
+      : {}),
   });
 
   const logger = createLogger({ level: config.logLevel, json: config.jsonLogs, scope: 'lastentry' });
@@ -74,7 +80,21 @@ async function main(): Promise<void> {
     maxPerWindow: `$${(config.strategyMode === 'contested' ? config.contested : config.strategy).maxNotionalUsd}`,
   });
   if (config.mode === 'live') {
-    logger.warn('LIVE MODE — real orders, held to settlement, no hedge');
+    // Refuse rather than warn. A warning scrolls past; this is the last point
+    // at which a misconfigured live session can be stopped for free.
+    const blockers = liveModeBlockers(config);
+    if (blockers.length > 0) {
+      process.stderr.write(
+        `\n  Refusing to start in live mode:\n${blockers.map((b) => `    - ${b}`).join('\n')}\n\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    logger.warn('LIVE MODE — real orders, held to settlement, no hedge', {
+      maxPerWindow: `$${(config.strategyMode === 'contested' ? config.contested : config.strategy).maxNotionalUsd}`,
+      liveCap: `$${config.money.maxLiveNotionalUsd}`,
+      dailyStop: `$${config.money.maxDailyLossUsd}`,
+    });
   }
 
   // --- feeds ---------------------------------------------------------------
@@ -131,6 +151,14 @@ async function main(): Promise<void> {
           config: config.polymarket,
           clock,
           logger: logger.child('clob'),
+          // Built here and nowhere else: the key stays inside the signer, and
+          // `liveModeBlockers` has already refused the run if it is missing.
+          signer: createClobSigner({
+            privateKey: config.polymarket.privateKey as string,
+            funderAddress: config.polymarket.funderAddress,
+            signatureType: config.polymarket.signatureType,
+            tickSize: String(config.polymarket.tickSize) as '0.01',
+          }),
           resolveToken: (marketId, outcome) => {
             const record = registryRef?.get(marketId);
             return outcome === 'YES' ? record?.market.yesTokenId : record?.market.noTokenId;
@@ -190,11 +218,19 @@ async function main(): Promise<void> {
         bucketSeconds: config.polymarket.bucketSeconds,
         twapWindowSec: config.twapWindowSec,
         mode: config.mode,
+        liveLabel: config.strategyMode === 'contested' && config.contested.invertSide
+          ? 'live — inverted (buys the opposite leg)'
+          : 'live',
       }),
       clock,
       logger: logger.child('dashboard'),
       commands: { kill: (reason) => bot.kill(reason) },
-      trails: { windowTrail: (close) => bot.windowTrail(close) },
+      trails: {
+        windowTrail: (close) => bot.windowTrail(close),
+        shadowFills: (close) => bot.shadowFills(close),
+        shadowTrail: (close) => bot.shadowWindowTrail(close),
+        journalPage: (offset, limit) => bot.journalPage(offset, limit),
+      },
     });
     // The dashboard is an observer, not a dependency. If it cannot bind, say so
     // loudly and keep trading — killing a live position because a UI port is
@@ -229,7 +265,7 @@ async function main(): Promise<void> {
     const s = bot.summary();
     process.stdout.write(
       `\n  ${s.windows} windows · ${s.traded} traded · ${s.wins}W/${s.losses}L · ` +
-        `P&L $${s.pnlUsd.toFixed(2)} (fees $${s.feesUsd.toFixed(2)})\n` +
+        `P&L $${s.netPnlUsd.toFixed(2)} after fees (fees $${s.feesUsd.toFixed(2)})\n` +
         `  model called ${s.lockedWindows} windows` +
         `${s.modelAccuracy === null ? '' : ` at ${(s.modelAccuracy * 100).toFixed(1)}% accuracy`}\n` +
         `  journal: ${config.journalPath}\n\n`,

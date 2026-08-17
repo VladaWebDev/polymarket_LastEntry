@@ -26,6 +26,7 @@ import {
   type PolymarketConfig,
 } from '../config/venues.js';
 import type { ContestedEntryConfig } from '../strategy/contestedEntry.js';
+import type { ShadowMode } from './shadow.js';
 import type { LateEntryConfig } from '../strategy/lateEntry.js';
 
 /** Volatility estimation. The model needs one number; this produces it. */
@@ -49,6 +50,16 @@ export interface VolatilityConfig {
 /** Money at risk, and what stops it. */
 export interface MoneyConfig {
   readonly bankrollUsd: number;
+  /**
+   * Hard ceiling on per-window notional when trading real money.
+   *
+   * Deliberately separate from the strategy's own `maxNotionalUsd`, and much
+   * smaller: that one is tuned against whatever the backtest last said, and a
+   * tuning session should not be able to raise the amount of real money at
+   * risk as a side effect. Live mode refuses to start if the strategy's cap
+   * exceeds this.
+   */
+  readonly maxLiveNotionalUsd: number;
   /**
    * Fallback Kelly fraction, used when `strategy.kellyFraction` is 0.
    *
@@ -117,6 +128,14 @@ export interface LastEntryBotConfig {
    */
   readonly minStableMs: number;
   /**
+   * Explicit acknowledgement that this run may spend real money.
+   *
+   * Required by {@link liveModeBlockers} in live mode and ignored otherwise.
+   * `mode` alone is not enough: it is settable from a config file, and a stale
+   * one should not be able to start a live session on its own.
+   */
+  readonly liveConfirmed: boolean;
+  /**
    * A second contested configuration, evaluated on every tick but never traded.
    *
    * The overrides are merged over the live `contested` block, so the shadow
@@ -128,6 +147,25 @@ export interface LastEntryBotConfig {
     readonly enabled: boolean;
     /** Shown on the dashboard beside the live figures. */
     readonly label: string;
+    /**
+     * `config` runs the planner with `overrides`; `mirror` takes the other
+     * side of every live entry. They answer different questions — see
+     * {@link ShadowMode}.
+     */
+    readonly mode: ShadowMode;
+    /**
+     * Whether the shadow's gates track the live strategy's.
+     *
+     * True merges `overrides` over whatever `contested` currently holds, so a
+     * change to the live gates moves the shadow with it. That is right when
+     * the shadow is a *variant* of live and the point is to isolate one field.
+     *
+     * False merges them over the shipped defaults instead, leaving the shadow
+     * fixed while the live side is retuned. That is what a **baseline** needs:
+     * a comparison is worthless if both sides move whenever one is adjusted.
+     */
+    readonly inheritLive: boolean;
+    /** Only consulted in `config` mode. */
     readonly overrides: Partial<ContestedEntryConfig>;
   };
   /**
@@ -198,6 +236,22 @@ export interface LastEntryBotConfig {
    * not the ability to score the session.
    */
   readonly trailPath: string;
+  /**
+   * Where the shadow's per-window results are kept.
+   *
+   * Its own file because it is a hypothetical: mixing it into the journal
+   * would put trades that never happened into the record of trades that did.
+   */
+  readonly shadowPath: string;
+  /**
+   * Where the shadow's per-second decision trail is kept.
+   *
+   * Its own file for the same reason `trailPath` is separate from the journal:
+   * bulky, read back only for the one window being inspected, and expendable.
+   * Without it a restart leaves every earlier window showing the live side's
+   * ticks and nothing for the shadow.
+   */
+  readonly shadowTrailPath: string;
   readonly dashboard: DashboardSettings;
   /** Transport — these describe the venues, not the strategy. */
   readonly binance: BinanceConfig;
@@ -213,16 +267,23 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
   // 30s: a property of the Chainlink stream the venue settles on, established
   // by scoring both candidate rules against ten resolved markets (10/10 for
   // "TWAP at close >= TWAP at open" vs 7/10 for the window-average rule).
-  twapWindowSec: 30,
-  minStableMs: 3_000,
+  twapWindowSec: 60,
+  minStableMs: 0,
+  liveConfirmed: false,
   shadow: {
     enabled: true,
     // Over 71h of recorded tape this was the difference between -$2,599 and
     // +$3,624: an unreachable surcharge for trading against the model's own
     // margin, which forbids those entries outright. Running it as a shadow is
     // how that gets confirmed forward rather than on the tape that suggested it.
-    label: 'with-margin only',
-    overrides: { againstMarginExtraEdge: 1 },
+    // The direct test of the live strategy: if it is worse than a coin flip,
+    // its exact inverse should beat one — after paying the spread and the fee
+    // on the other leg, which is what makes this a real question rather than
+    // an arithmetic identity.
+    label: 'reverse of live',
+    mode: 'mirror',
+    inheritLive: true,
+    overrides: {},
   },
   spotSource: 'binance',
   tailWeight: 0.12,
@@ -230,7 +291,7 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
   strategyMode: 'contested',
   contested: {
     enabled: true,
-    minSecondsToExpiry: 2.5,
+    minSecondsToExpiry: 20,
     // The last minute, not just the averaging window.
     //
     // Beyond `twapWindowSec` nothing of X(T) is realised yet, so `E[X(T)]`
@@ -245,7 +306,7 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
     // part, the model has no information the book lacks beyond pricing the
     // right contract. The edge out here is that the book compares spot to
     // spot-at-open while the contract compares the TWAP to TWAP-at-open.
-    maxSecondsToExpiry: 60,
+    maxSecondsToExpiry: 65,
     // Nothing needs to be banked: outside the averaging window the model is a
     // forecast, and requiring a realised fraction would exclude the whole band.
     minLockedFraction: 0,
@@ -254,7 +315,9 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
     // undecided enough that the book pricing a side at 0.15 is a claim the
     // measurement does not support.
     maxLockZ: 1.2,
-    maxMarginUsd: 3,
+    maxMarginUsd: 1,
+    minMarginUsd: 0,
+    invertSide: false,
     // Above this the standing side would need a move large enough to be
     // unlikely, and the window is not really contested.
     maxFlipMoveUsd: 40,
@@ -328,11 +391,14 @@ export const DEFAULT_LAST_ENTRY_CONFIG: LastEntryBotConfig = Object.freeze({
     bankrollUsd: 10_000,
     kellyFraction: 0.15,
     maxDailyLossUsd: 500,
+    maxLiveNotionalUsd: 5,
     maxConsecutiveLosses: 4,
     lossCooldownMs: 900_000,
   },
   journalPath: './out/lastentry-journal.jsonl',
   trailPath: './out/lastentry-trails.jsonl',
+  shadowPath: './out/lastentry-shadow.jsonl',
+  shadowTrailPath: './out/lastentry-shadow-trails.jsonl',
   dashboard: {
     enabled: true,
     host: '127.0.0.1',
@@ -366,6 +432,8 @@ export function lastEntryConfigFromEnv(
     logLevel: env.LOG_LEVEL as LastEntryBotConfig['logLevel'] | undefined,
     journalPath: env.LE_JOURNAL_PATH,
     trailPath: env.LE_TRAIL_PATH,
+    shadowPath: env.LE_SHADOW_PATH,
+    shadowTrailPath: env.LE_SHADOW_TRAIL_PATH,
     dashboard: {
       enabled: bool(env.DASHBOARD_ENABLED),
       host: env.DASHBOARD_HOST,
@@ -399,7 +467,12 @@ export function lastEntryConfigFromEnv(
       wsUrl: env.CHAINLINK_WS_URL,
       apiKey: env.CHAINLINK_API_KEY,
       userSecret: env.CHAINLINK_USER_SECRET,
-      settlementStreamId: env.CHAINLINK_BTC_TWAP30S_STREAM_ID,
+      // The 60s stream, because that is what the venue settles on. Its own
+      // market description names the source: `btc-usd-twap-60s-streams`.
+      // Running the 30s stream instead disagreed with the venue on 5 of 45
+      // recent windows — all of them near-ties, which is the only regime this
+      // bot trades, so it scored 23% of its own positions backwards.
+      settlementStreamId: env.CHAINLINK_BTC_TWAP60S_STREAM_ID ?? env.CHAINLINK_BTC_TWAP30S_STREAM_ID,
       spotStreamId: env.CHAINLINK_BTC_STREAM_ID,
       pollMs: num(env.CHAINLINK_POLL_MS),
     },
@@ -410,6 +483,81 @@ export function lastEntryConfigFromEnv(
  * Validate the invariants that would otherwise fail confusingly at runtime, or
  * — worse — not fail at all and simply never trade.
  */
+/**
+ * Everything that must be true before this bot may spend real money.
+ *
+ * Separate from {@link validateLastEntryConfig} because the cost of being
+ * wrong is different in kind: a bad paper config wastes a session, a bad live
+ * config spends the bankroll. Returns the reasons it must not start, so the
+ * caller can print all of them rather than one per restart.
+ */
+export function liveModeBlockers(cfg: LastEntryBotConfig): string[] {
+  const errors: string[] = [];
+  if (cfg.mode !== 'live') return errors;
+
+  const pm = cfg.polymarket;
+
+  // Presence is not enough. `.env.example` ships every one of these as the
+  // literal string `<value>`, and a copied-but-unedited file satisfies a
+  // truthiness check while producing auth failures at the venue and a signer
+  // that throws on its first order. These are shape checks only — no value is
+  // ever read into a message.
+  const PLACEHOLDER = '<value>';
+  const placeholder = (v?: string): boolean => v === PLACEHOLDER;
+
+  if (!pm.privateKey) {
+    errors.push('polymarket.privateKey is required to sign orders (PM_PRIVATE_KEY)');
+  } else if (placeholder(pm.privateKey)) {
+    errors.push('polymarket.privateKey is still the `<value>` placeholder from .env.example');
+  } else if (!/^0x[0-9a-fA-F]{64}$/.test(pm.privateKey)) {
+    errors.push(
+      `polymarket.privateKey is malformed: expected 0x followed by 64 hex characters, got ${pm.privateKey.length} characters`,
+    );
+  }
+
+  for (const [name, value] of [
+    ['apiKey', pm.apiKey],
+    ['apiSecret', pm.apiSecret],
+    ['apiPassphrase', pm.apiPassphrase],
+  ] as const) {
+    if (!value) errors.push(`polymarket.${name} is required (PM_${name.replace(/([A-Z])/g, '_$1').toUpperCase()})`);
+    else if (placeholder(value)) errors.push(`polymarket.${name} is still the \`<value>\` placeholder from .env.example`);
+  }
+
+  if (!pm.funderAddress) {
+    errors.push('polymarket.funderAddress is required — the wallet fills settle against (PM_FUNDER_ADDRESS)');
+  } else if (placeholder(pm.funderAddress)) {
+    errors.push('polymarket.funderAddress is still the `<value>` placeholder from .env.example');
+  } else if (!/^0x[0-9a-fA-F]{40}$/.test(pm.funderAddress)) {
+    errors.push('polymarket.funderAddress is not a 20-byte hex address');
+  }
+
+  // An explicit, per-run acknowledgement. The mode flag alone is one typo away
+  // from a live session, and `npm run bot:live` is one shell-history arrow key
+  // away from it.
+  if (!cfg.liveConfirmed) {
+    errors.push(
+      'live mode requires --confirm-live (or LE_CONFIRM_LIVE=1): trading real money must be deliberate, not a flag away',
+    );
+  }
+
+  // A ceiling that does not depend on the strategy being right about anything.
+  const gates = cfg.strategyMode === 'contested' ? cfg.contested : cfg.strategy;
+  if (gates.maxNotionalUsd > cfg.money.maxLiveNotionalUsd) {
+    errors.push(
+      `per-window notional $${gates.maxNotionalUsd} exceeds the live cap of ` +
+        `$${cfg.money.maxLiveNotionalUsd} (money.maxLiveNotionalUsd)`,
+    );
+  }
+  if (cfg.money.maxDailyLossUsd > cfg.money.bankrollUsd) {
+    errors.push(
+      `maxDailyLossUsd $${cfg.money.maxDailyLossUsd} exceeds the bankroll ` +
+        `$${cfg.money.bankrollUsd} — the daily stop can never fire`,
+    );
+  }
+  return errors;
+}
+
 export function validateLastEntryConfig(cfg: LastEntryBotConfig): string[] {
   const errors: string[] = [];
   const contested = cfg.strategyMode === 'contested';
@@ -432,8 +580,22 @@ export function validateLastEntryConfig(cfg: LastEntryBotConfig): string[] {
           ` (${cfg.polymarket.bucketSeconds}s); before the open there is no strike`,
       );
     }
-    if (c.maxLockZ <= 0) errors.push('contested.maxLockZ must be > 0');
-    if (c.maxMarginUsd <= 0) errors.push('contested.maxMarginUsd must be > 0');
+    if (c.maxLockZ < 0) errors.push('contested.maxLockZ must be >= 0 (0 disables the ceiling)');
+    if (c.maxMarginUsd < 0) errors.push('contested.maxMarginUsd must be >= 0 (0 disables the ceiling)');
+    if (c.minMarginUsd < 0) errors.push('contested.minMarginUsd must be >= 0 (0 disables the floor)');
+    if (c.maxMarginUsd > 0 && c.minMarginUsd >= c.maxMarginUsd) {
+      errors.push(
+        `contested.minMarginUsd ($${c.minMarginUsd}) must be below maxMarginUsd ($${c.maxMarginUsd}), ` +
+          'or no margin can satisfy both',
+      );
+    }
+    if (c.invertSide && cfg.shadow.enabled && cfg.shadow.mode === 'mirror') {
+      errors.push(
+        'contested.invertSide with a mirror shadow is circular: the shadow would ' +
+          'mirror an already-inverted side, i.e. re-run the original strategy. ' +
+          "Set shadow.mode to 'config' or disable the shadow.",
+      );
+    }
     if (c.maxFlipMoveUsd <= 0) errors.push('contested.maxFlipMoveUsd must be > 0');
     if (c.minEdge <= 0) errors.push('contested.minEdge must be > 0');
     if (c.againstMarginExtraEdge < 0) errors.push('contested.againstMarginExtraEdge must be >= 0');
@@ -441,7 +603,10 @@ export function validateLastEntryConfig(cfg: LastEntryBotConfig): string[] {
     // The whole risk model is "break-even accuracy is the entry price". Paying
     // above half turns that into a coin flip you need to win, which is the
     // shape this mode exists to avoid.
-    if (c.maxEntryPrice > 0.5) {
+    // Only meaningful when the chosen side is the one bought. With
+    // `invertSide` the asymmetry is deliberately the other way round, and the
+    // cap does not gate anything the bot pays.
+    if (!c.invertSide && c.maxEntryPrice > 0.5) {
       errors.push('contested.maxEntryPrice must be <= 0.5, or the payoff asymmetry inverts');
     }
     if (c.minCoverage < 0 || c.minCoverage > 1) errors.push('contested.minCoverage must be in [0,1]');
@@ -526,7 +691,7 @@ function sharedErrors(cfg: LastEntryBotConfig): string[] {
     errors.push('chainlink.apiKey and chainlink.userSecret are required — the settlement series is not optional');
   }
   if (!cfg.chainlink.settlementStreamId) {
-    errors.push('chainlink.settlementStreamId is required (the BTC/USD 30s-TWAP stream)');
+    errors.push('chainlink.settlementStreamId is required (the BTC/USD 60s-TWAP stream)');
   }
   // Without the spot stream there is no underlying to integrate.
   if (cfg.spotSource === 'chainlink' && !cfg.chainlink.spotStreamId) {
@@ -570,6 +735,41 @@ function sharedErrors(cfg: LastEntryBotConfig): string[] {
   return errors;
 }
 
+/**
+ * `out/foo.jsonl` -> `out/foo.live.jsonl`.
+ *
+ * The suffix goes before the extension so the two sit side by side in a
+ * listing and keep their type.
+ */
+function liveVariant(path: string): string {
+  const dot = path.lastIndexOf('.');
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return dot > slash ? `${path.slice(0, dot)}.live${path.slice(dot)}` : `${path}.live`;
+}
+
+/**
+ * Give a live session its own record files.
+ *
+ * Paper and live otherwise write to one journal, one trail archive and one
+ * shadow history, interleaved with nothing to tell them apart — and the
+ * journal is recovered on startup, so a live run would also inherit paper's
+ * P&L as its own opening balance. Two resets have already been needed for
+ * exactly this class of mix-up, and both times the records had to be thrown
+ * away rather than untangled.
+ *
+ * Derived rather than configured: a second set of paths an operator has to
+ * remember to change is a second set they can forget.
+ */
+function withLiveRecordPaths(cfg: LastEntryBotConfig): LastEntryBotConfig {
+  return {
+    ...cfg,
+    journalPath: liveVariant(cfg.journalPath),
+    trailPath: liveVariant(cfg.trailPath),
+    shadowPath: liveVariant(cfg.shadowPath),
+    shadowTrailPath: liveVariant(cfg.shadowTrailPath),
+  };
+}
+
 export function loadLastEntryConfig(
   fileOverrides?: DeepPartial<LastEntryBotConfig>,
   env: NodeJS.ProcessEnv = process.env,
@@ -578,10 +778,11 @@ export function loadLastEntryConfig(
   // the operator would believe a limit was applied when it was not.
   const stray = unknownKeys(fileOverrides ?? {}, DEFAULT_LAST_ENTRY_CONFIG);
   if (stray.length > 0) throw new Error(`Unknown configuration key(s): ${stray.join(', ')}`);
-  const merged = mergeConfig(
+  const base = mergeConfig(
     mergeConfig(DEFAULT_LAST_ENTRY_CONFIG, fileOverrides),
     lastEntryConfigFromEnv(env),
   );
+  const merged = base.mode === 'live' ? withLiveRecordPaths(base) : base;
   const errors = validateLastEntryConfig(merged);
   if (errors.length > 0) throw new Error(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
   return Object.freeze(merged);

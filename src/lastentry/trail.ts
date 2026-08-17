@@ -39,13 +39,17 @@ import { nullLogger, type Logger } from '../core/logger.js';
  *
  * The bot can only act inside the entry band, so the minutes before it are a
  * price drifting with nothing deciding about it — 300 samples per window to
- * record the four that mattered. Trimming to the last minute cuts the trail by
- * ~5x, which is what makes keeping it on disk cheap.
+ * record the four that mattered. Trimming to the band cuts the trail by ~3x,
+ * which is what makes keeping it on disk cheap.
+ *
+ * It must cover the whole of `contested.maxSecondsToExpiry`: an entry taken at
+ * the top of the band would otherwise leave no record of the ticks that led to
+ * it, which is the one thing the trail exists to answer.
  *
  * Actions are exempt: an order, a fill or a settlement is recorded whenever it
  * happens. Each occurred exactly once and no sampling rule may drop it.
  */
-export const TRAIL_RECORD_WITHIN_SEC = 60;
+export const TRAIL_RECORD_WITHIN_SEC = 90;
 
 /**
  * Windows retained, in memory and when reloading from disk.
@@ -158,7 +162,7 @@ export class TrailStore {
   constructor(
     /** @see TRAIL_WINDOWS */
     private readonly maxWindows = TRAIL_WINDOWS,
-    /** Events kept per window; the recorded minute yields ~60 looks at 1 Hz. */
+    /** Events kept per window; the recorded band yields ~90 looks at 1 Hz. */
     private readonly maxEvents = 120,
     private readonly lookIntervalMs = 1_000,
     /** @see TRAIL_RECORD_WITHIN_SEC */

@@ -126,7 +126,8 @@
       <table id="shadow-table">
         <thead>
           <tr><th></th><th class="num">traded</th><th class="num">record</th><th class="num">win rate</th>
-              <th class="num">break-even</th><th class="num">edge</th><th class="num">P&amp;L</th></tr>
+              <th class="num">break-even</th><th class="num">edge</th>
+              <th class="num">fees</th><th class="num">P&amp;L after fees</th></tr>
         </thead>
         <tbody id="shadow-body"></tbody>
       </table>
@@ -135,18 +136,27 @@
   </section>
 
   <section class="panel">
-    <h2>Resolved windows</h2>
+    <div class="panel-head">
+      <h2>Resolved windows</h2>
+      <div class="pager">
+        <button type="button" id="jrn-first">« newest</button>
+        <button type="button" id="jrn-prev">‹</button>
+        <span id="jrn-page" class="muted">—</span>
+        <button type="button" id="jrn-next">›</button>
+      </div>
+    </div>
     <div class="table-scroll">
       <table id="journal">
         <thead>
           <tr>
             <th>window (ET)</th><th>τ</th><th>banked</th><th class="num">margin</th>
             <th class="num">flip</th><th class="num">model</th><th class="num">book</th>
-            <th>called</th><th>result</th><th class="num">P&amp;L</th><th>note</th>
+            <th>called</th><th>result</th><th class="num">P&amp;L</th>
+            <th class="shadow-col">shadow</th><th class="num shadow-col">shadow P&amp;L</th><th>note</th>
           </tr>
         </thead>
         <tbody id="journal-body">
-          <tr class="empty"><td colspan="11">No window has resolved yet.</td></tr>
+          <tr class="empty"><td colspan="13">No window has resolved yet.</td></tr>
         </tbody>
       </table>
     </div>
@@ -164,6 +174,11 @@
     <div class="win-summary" id="trail-summary"></div>
     <canvas id="trail-chart"></canvas>
     <div class="legend" id="trail-legend"></div>
+    <div class="trail-tabs">
+      <button type="button" id="tab-live" class="tab on">live</button>
+      <button type="button" id="tab-shadow" class="tab">shadow</button>
+      <span class="muted" id="trail-tab-note"></span>
+    </div>
     <div class="table-scroll">
       <table id="trail-table">
         <thead>

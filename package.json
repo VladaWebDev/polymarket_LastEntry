@@ -19,9 +19,11 @@
     "coverage": "vitest run --coverage",
     "survey": "tsx src/lastentry/survey.ts",
     "backtest": "tsx src/lastentry/backtest.ts",
-    "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit"
+    "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit",
+    "derive-creds": "tsx src/execution/deriveCreds.ts"
   },
   "dependencies": {
+    "@polymarket/clob-client": "^5.8.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {

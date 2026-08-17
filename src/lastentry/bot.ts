@@ -38,11 +38,11 @@ import { impliedPrices, type FeeModel } from '../strategy/edge.js';
 import { planContestedEntry, type ContestedEntryDecision } from '../strategy/contestedEntry.js';
 import { planLateEntry, type LateEntryDecision } from '../strategy/lateEntry.js';
 import { lockInEstimate, type LockInResult } from '../strategy/lockIn.js';
-import type { LastEntryBotConfig } from './config.js';
-import { Journal, summarise, type JournalEntry, type JournalSummary } from './journal.js';
+import { DEFAULT_LAST_ENTRY_CONFIG, type LastEntryBotConfig } from './config.js';
+import { aggregateTraded, Journal, JOURNAL_VIEW_ROWS, loadJournal, readJournalPage, summarise, type JournalEntry, type JournalSummary } from './journal.js';
 import { LastEntryRisk } from './risk.js';
 import { TrailArchive, TrailStore, TRAIL_WINDOWS, type WindowTrail } from './trail.js';
-import { ShadowRun, type ShadowSummary } from './shadow.js';
+import { appendShadow, loadShadow, ShadowRun, walkAsksWithin, type ShadowSummary, type ShadowWindow } from './shadow.js';
 import { RealisedVolatility } from './volatility.js';
 
 export interface LastEntryBotDeps {
@@ -193,8 +193,47 @@ export class LastEntryBot {
    * always an *unbroken* run rather than a total across the window.
    */
   private readonly intentSince = new Map<string, { since: number; outcome: Outcome }>();
+  /**
+   * The side this window is committed to, from the moment an order is *sent*.
+   *
+   * The planner already refuses to buy opposite a held position, but a fill
+   * takes ~120ms to come back and the loop runs at 4 Hz, so between sending and
+   * filling the position still reads flat and the opposite leg passes the
+   * check. That race is how the bot ended up long both legs in 3 of 23 windows
+   * on tape. Committing on the send, not on the fill, closes it.
+   */
+  private readonly committedSide = new Map<string, Outcome>();
   /** The alternative configuration, scored alongside but never traded. */
   private readonly shadow: ShadowRun | null;
+  /** The shadow's own trail, kept and persisted the same way the live one is. */
+  private readonly shadowTrail = new TrailStore();
+  private readonly shadowTrailArchive: TrailArchive;
+  /**
+   * Realised P&L from windows that settled before this process started.
+   *
+   * Carried separately because the portfolio only knows about fills it saw:
+   * equity would otherwise report a full bankroll on a session that is down,
+   * and a restart would read as having undone the losses.
+   */
+  private recoveredPnlUsd = 0;
+  /**
+   * The live side's totals over **every** window on file.
+   *
+   * Cached and recomputed on settlement: the comparison table needs the same
+   * denominator the shadow reports itself on, and reading the journal on each
+   * 4 Hz frame to get it would be hundreds of file reads for a number that
+   * changes once per window.
+   */
+  private liveAggregate = aggregateTraded([]);
+  /**
+   * The session panel's figures, over every window on file.
+   *
+   * `summarise(this.entries)` covers only what this process recovered at
+   * startup plus what it has seen since — so the Session panel counted a
+   * different set of windows than the comparison table beside it, and the two
+   * disagreed on the same session.
+   */
+  private fullSummary: JournalSummary | null = null;
   private readonly fillsByMarket = new Map<string, { shares: number; cost: number; fees: number; outcome: Outcome }>();
   private readonly entries: JournalEntry[] = [];
 
@@ -227,16 +266,53 @@ export class LastEntryBot {
     this.risk = new LastEntryRisk(cfg.money, deps.clock.now());
     this.journal = new Journal(cfg.journalPath, this.log.child('journal'));
     this.trailArchive = new TrailArchive(cfg.trailPath, this.log.child('trail'));
+    this.shadowTrailArchive = new TrailArchive(cfg.shadowTrailPath, this.log.child('shadow-trail'));
+    for (const t of this.shadowTrailArchive.load(TRAIL_WINDOWS)) this.shadowTrail.restore(t);
+    // History, not a fresh start. The windows resolved and the money moved;
+    // only the process memory went away, so it is read back rather than zeroed.
+    const past = loadJournal(cfg.journalPath, JOURNAL_VIEW_ROWS);
+    for (const e of past) {
+      this.entries.push(e);
+      if (e.traded) this.recoveredPnlUsd += e.pnlUsd - e.feesUsd;
+      // Replayed with their real timestamps, so the daily-loss total and the
+      // consecutive-loss streak survive a restart — resetting them would let a
+      // stop be cleared by bouncing the process — while any cooldown is judged
+      // against elapsed wall-clock and has usually already expired.
+      if (e.traded) this.risk.settle(e.pnlUsd - e.feesUsd, e.closeTime);
+    }
+    this.refreshTotals(cfg.journalPath);
+    if (past.length > 0) {
+      this.log.info('journal recovered', {
+        windows: past.length,
+        pnl: round2(this.recoveredPnlUsd),
+        path: cfg.journalPath,
+      });
+    }
+
     this.shadow = cfg.shadow.enabled
       ? new ShadowRun(
           cfg.shadow.label,
-          { ...cfg.contested, ...cfg.shadow.overrides },
+          // A shadow that inherits the live gates cannot serve as a baseline:
+          // retuning live moves both sides and the comparison measures nothing.
+          {
+            ...(cfg.shadow.inheritLive ? cfg.contested : DEFAULT_LAST_ENTRY_CONFIG.contested),
+            ...cfg.shadow.overrides,
+          },
           cfg.money.bankrollUsd,
           cfg.minStableMs,
           cfg.money,
           deps.clock.now(),
+          cfg.shadow.mode,
+          this.shadowTrail,
         )
       : null;
+    if (this.shadow) {
+      const rows = loadShadow(cfg.shadowPath, JOURNAL_VIEW_ROWS);
+      if (rows.length > 0) {
+        this.shadow.hydrate(rows);
+        this.log.info('shadow recovered', { windows: rows.length, path: cfg.shadowPath });
+      }
+    }
     // Restored before the first window so a restart mid-session does not blank
     // the popup for every window that came before it.
     const restored = this.trailArchive.load(TRAIL_WINDOWS);
@@ -344,6 +420,7 @@ export class LastEntryBot {
           this.registry.upsert(event.market);
           this.history.noteClose(event.market.closeTime);
           this.trail.note(event.market.id, event.market.slug, event.market.openTime, event.market.closeTime);
+          this.shadowTrail.note(event.market.id, event.market.slug, event.market.openTime, event.market.closeTime);
           break;
         case 'pmBook':
           this.registry.updateBook(event.book);
@@ -420,6 +497,46 @@ export class LastEntryBot {
    */
   windowTrail(closeTime: number): WindowTrail | null {
     return this.trail.byCloseTime(closeTime);
+  }
+
+  /**
+   * Swap an entry onto the opposite leg.
+   *
+   * The planner sized and priced for the side it chose; the other side costs
+   * roughly `1 - price`, so carrying either number across would stake several
+   * times the money at a limit the book will never meet. Both are re-derived
+   * against the notional cap, walking that leg's ladder — the same arithmetic
+   * the mirror shadow uses, sharing one implementation so the thing that trades
+   * and the thing that measured it cannot drift apart.
+   */
+  private invert(record: MarketRecord, decision: EntryDecision): EntryDecision {
+    const intent = decision.intent;
+    if (!intent) return decision;
+    const cfg = this.deps.config.contested;
+    const other: Outcome = intent.outcome === 'YES' ? 'NO' : 'YES';
+    const leg = other === 'YES' ? record.book?.yes : record.book?.no;
+    const asks = leg?.asks ?? [];
+    if (asks.length === 0) return { ...decision, intent: null, blockedBy: `no ${other} offer to invert into` };
+
+    const spent = this.fillsByMarket.get(record.market.id)?.cost ?? 0;
+    const room = Math.max(0, cfg.maxNotionalUsd - spent);
+    if (room <= 0) return { ...decision, intent: null, blockedBy: 'window notional already spent' };
+
+    const want = Math.min(cfg.maxSharesPerMarket, Math.floor(room / Math.max(asks[0]?.price ?? 1, 0.01)));
+    // 0.99 rather than `maxEntryPrice`: that cap bounds how much the *chosen*
+    // side may cost, and paying up for the opposite side is the whole point
+    // here. The ceiling only stops a leg with no real offer booking a
+    // near-certain dollar for a cent.
+    const filled = walkAsksWithin(asks, want, room, 0.99);
+    if (filled.qty < record.market.minOrderShares) {
+      return { ...decision, intent: null, blockedBy: `inverted size ${filled.qty} below venue minimum` };
+    }
+    const limit = filled.cost / filled.qty;
+    return {
+      ...decision,
+      outcome: other,
+      intent: { ...intent, outcome: other, price: limit, qty: filled.qty, reason: `${intent.reason} (inverted)` },
+    };
   }
 
   /**
@@ -535,26 +652,6 @@ export class LastEntryBot {
       fees: this.fees,
       tickSize: cfg.polymarket.tickSize,
     };
-    // The shadow is fed the same inputs before the live decision is taken, so
-    // both see one identical view of the window — a shadow evaluated on a later
-    // tick would be comparing against a book that had already moved.
-    if (this.shadow) {
-      this.shadow.observe(
-        {
-          ...common,
-          config: cfg.contested,
-          sizing: {
-            bankrollUsd: cfg.money.bankrollUsd,
-            kellyFraction: cfg.money.kellyFraction,
-            maxOrderShares: cfg.contested.maxSharesPerMarket,
-          },
-          spentUsd: 0,
-        },
-        record.market.id,
-        now,
-      );
-    }
-
     // Per-window caps live on the mode's own block; `money` is the coarser
     // session-level stop applied by `LastEntryRisk` above.
     const decision =
@@ -629,11 +726,54 @@ export class LastEntryBot {
     // the position disagreeing about whether a trade happened. The risk gate
     // used to be safe here only because it returned early a few lines above;
     // anything added beside it inherited the bug rather than the guard.
-    if (effective.intent) {
+    // Evaluated after the live decision and on the same inputs: a `config`
+    // shadow reaches its own view from an identical view of the window, and a
+    // `mirror` shadow needs to know what actually went out — including whether
+    // the risk gate or the settling period stopped it.
+    this.shadow?.observe(
+      {
+        ...common,
+        config: cfg.contested,
+        sizing: {
+          bankrollUsd: cfg.money.bankrollUsd,
+          kellyFraction: cfg.money.kellyFraction,
+          maxOrderShares: cfg.contested.maxSharesPerMarket,
+        },
+        spentUsd: 0,
+      },
+      record.market.id,
+      now,
+      // The **raw** decision, not `effective`: a mirror is meant to act on the
+      // signal, and `effective` has already been held back by the settling
+      // period and the risk gate. Passing that would make the mirror inherit a
+      // delay it is not subject to — it applies its own risk gate, and its
+      // whole point is to enter the moment the model wants the other side.
+      decision.intent
+        ? { outcome: decision.intent.outcome, qty: decision.intent.qty, price: decision.intent.price }
+        : null,
+    );
+
+    // Inverted before the commitment check, so the side that gets recorded is
+    // the one actually bought.
+    const outgoing = cfg.contested.invertSide ? this.invert(record, effective) : effective;
+
+    if (outgoing.intent) {
+      const committed = this.committedSide.get(record.market.id);
+      if (committed !== undefined && committed !== outgoing.intent.outcome) {
+        // A matched pair redeems for $1 having paid two asks and two fees, so
+        // reversing mid-window is a guaranteed loss on the matched portion.
+        return {
+          ...base,
+          lock,
+          decision: { ...outgoing, intent: null, blockedBy: `already committed ${committed} this window` },
+          marketImplied: prices.implied,
+        };
+      }
+      this.committedSide.set(record.market.id, outgoing.intent.outcome);
       this.lastEntryAt.set(record.market.id, now);
-      await this.send(record, effective, now);
+      await this.send(record, outgoing, now);
     }
-    return { ...base, lock, decision: effective, marketImplied: prices.implied };
+    return { ...base, lock, decision: outgoing, marketImplied: prices.implied };
   }
 
   /**
@@ -780,7 +920,8 @@ export class LastEntryBot {
     if (!record || record.resolved) return;
     this.registry.markResolved(marketId, winner);
     const pnl = this.portfolio.resolve(marketId, winner, ts);
-    this.shadow?.settle(marketId, winner, ts);
+    const shadowRow = this.shadow?.settle(marketId, winner, ts) ?? null;
+    if (shadowRow) appendShadow(this.deps.config.shadowPath, shadowRow, this.log);
     this.risk.settle(pnl, ts);
     void this.deps.gateway.cancelAll(marketId);
 
@@ -837,8 +978,11 @@ export class LastEntryBot {
     // outcome rather than stopping at the last look before it.
     const finished = this.trail.get(marketId);
     if (finished) this.trailArchive.append(finished);
+    const finishedShadow = this.shadowTrail.get(marketId);
+    if (finishedShadow) this.shadowTrailArchive.append(finishedShadow);
     this.journal.append(entry);
     this.entries.push(entry);
+    this.refreshTotals(this.deps.config.journalPath);
 
     this.log.info('window resolved', {
       slug: record.market.slug,
@@ -851,6 +995,7 @@ export class LastEntryBot {
 
     this.memory.delete(marketId);
     this.fillsByMarket.delete(marketId);
+    this.committedSide.delete(marketId);
   }
 
   // -- accessors for the console ---------------------------------------------
@@ -859,7 +1004,12 @@ export class LastEntryBot {
     return this.views;
   }
 
+  /**
+   * The session figures, over every window on file rather than this process's
+   * memory — so the Session panel and the comparison table agree.
+   */
   summary(): JournalSummary {
+    if (this.fullSummary) return this.fullSummary;
     return summarise(this.entries);
   }
 
@@ -867,6 +1017,43 @@ export class LastEntryBot {
   /** The shadow's running score, or null when none is configured. */
   shadowSummary(): ShadowSummary | null {
     return this.shadow?.summary() ?? null;
+  }
+
+  /** The shadow's decision trail for one window, keyed as the dashboard is. */
+  shadowWindowTrail(closeTime: number): WindowTrail | null {
+    return this.shadowTrail.byCloseTime(closeTime);
+  }
+
+  /** The shadow's fills in one window, so the chart can mark them. */
+  shadowFills(closeTime: number): readonly { ts: number; outcome: Outcome; shares: number; price: number }[] {
+    return this.shadow?.fillsFor(closeTime) ?? [];
+  }
+
+  /** What the shadow did window by window, newest first. */
+  shadowWindows(limit: number): readonly ShadowWindow[] {
+    return this.shadow?.windows(limit) ?? [];
+  }
+
+  /**
+   * Re-read the journal and recompute both whole-history figures.
+   *
+   * Called at startup and on each settlement — never on the 4 Hz frame, which
+   * would be hundreds of file reads for numbers that change once per window.
+   */
+  private refreshTotals(path: string): void {
+    const rows = readJournalPage(path, 0, Number.MAX_SAFE_INTEGER).rows;
+    this.liveAggregate = aggregateTraded(rows);
+    this.fullSummary = summarise(rows);
+  }
+
+  /** The live side's totals over every window on file. */
+  liveTotals(): ReturnType<typeof aggregateTraded> {
+    return this.liveAggregate;
+  }
+
+  /** One page of every window ever resolved, newest first. @see readJournalPage */
+  journalPage(offset: number, limit: number): { rows: readonly JournalEntry[]; total: number } {
+    return readJournalPage(this.deps.config.journalPath, offset, limit);
   }
 
   journalEntries(): readonly JournalEntry[] {
@@ -886,7 +1073,7 @@ export class LastEntryBot {
   }
 
   equityUsd(now: number): number {
-    return this.portfolio.snapshot(now).equity;
+    return this.portfolio.snapshot(now).equity + this.recoveredPnlUsd;
   }
 
   /** Stop opening positions. Existing ones still settle. */

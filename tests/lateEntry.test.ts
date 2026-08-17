@@ -684,7 +684,10 @@ describe('contested entry — buying the side the book abandoned', () => {
       position: new Portfolio(10_000).position('m1').snapshot(0.5),
       msSinceLastEntry: Number.POSITIVE_INFINITY,
       fees: CRYPTO_FEES,
-      config: DEFAULT_LAST_ENTRY_CONFIG.contested,
+      // The entry band is pinned here rather than inherited: these cases are
+      // about which side gets bought and why, and they should not start
+      // failing because the band moved. Band behaviour has its own tests.
+      config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minSecondsToExpiry: 2.5, maxSecondsToExpiry: 90 },
       sizing: SIZING,
       tickSize: 0.01,
       ...over,
@@ -708,6 +711,100 @@ describe('contested entry — buying the side the book abandoned', () => {
     expect(d.outcome).toBe('YES');
   });
 
+  it('refuses to buy the leg opposite one it already holds', () => {
+    // The margin crosses zero constantly in near-ties, so the model flips side
+    // mid-window. Acting on that leaves the bot long both legs, and a matched
+    // pair redeems for $1 after paying two asks and two fees — a guaranteed
+    // loss on the matched portion, which the journal hides by recording only
+    // the last fill's outcome.
+    const book = mkBook(0.85); // model ~0.5 vs book 0.85 ⇒ it wants NO
+    const flat = planContestedEntry(inputs({ record: mkRecord({ book }), prices: impliedPrices(book) }));
+    expect(flat.outcome).toBe('NO');
+
+    const holdingYes = new Portfolio(10_000);
+    holdingYes.applyFill({
+      ts: 0, marketId: 'm1', outcome: 'YES', side: 'BUY', price: 0.2, qty: 100,
+      fee: 0, orderClientId: 'x', liquidity: 'TAKER', tag: 't',
+    });
+    const d = planContestedEntry(
+      inputs({
+        record: mkRecord({ book }),
+        prices: impliedPrices(book),
+        position: holdingYes.position('m1').snapshot(0.5),
+      }),
+    );
+    expect(d.intent).toBeNull();
+    expect(d.outcome).not.toBe('NO');
+  });
+
+  it('still adds to the side it already holds', () => {
+    const book = mkBook(0.85);
+    const holdingNo = new Portfolio(10_000);
+    holdingNo.applyFill({
+      ts: 0, marketId: 'm1', outcome: 'NO', side: 'BUY', price: 0.15, qty: 50,
+      fee: 0, orderClientId: 'x', liquidity: 'TAKER', tag: 't',
+    });
+    const d = planContestedEntry(
+      inputs({
+        record: mkRecord({ book }),
+        prices: impliedPrices(book),
+        position: holdingNo.position('m1').snapshot(0.5),
+      }),
+    );
+    // Adding is not reversing: the guard must not freeze a position it opened.
+    expect(d.outcome).toBe('NO');
+    expect(d.blockedBy).toBeNull();
+  });
+
+  it('refuses a margin below the floor', () => {
+    // With the side inverted the bot buys what the model does *not* favour, so
+    // a window the model has no view on is a coin flip bought at the market's
+    // price with a fee on top. The floor is what stops that.
+    const cfgFloor = {
+      ...DEFAULT_LAST_ENTRY_CONFIG.contested,
+      minSecondsToExpiry: 2.5, maxSecondsToExpiry: 90,
+      minMarginUsd: 2, maxMarginUsd: 0,
+    };
+    const thin = { ...tie(), marginUsd: 0.4, z: 0.2 };
+    const d = planContestedEntry(inputs({ lock: thin, config: cfgFloor }));
+    expect(d.intent).toBeNull();
+    expect(d.blockedBy).toMatch(/below the \$2 floor/);
+
+    // Above it, the same window is tradable.
+    const solid = { ...tie(), marginUsd: 2.5, z: 0.2 };
+    expect(planContestedEntry(inputs({ lock: solid, config: cfgFloor })).blockedBy).toBeNull();
+  });
+
+  it('treats a zero z-ceiling as no ceiling, leaving the floor in charge', () => {
+    // A dollar floor against a z ceiling leaves only a narrow slot between
+    // them; disabling the z gate is what makes "at least $2" mean that.
+    const cfg = {
+      ...DEFAULT_LAST_ENTRY_CONFIG.contested,
+      minSecondsToExpiry: 2.5, maxSecondsToExpiry: 90,
+      minMarginUsd: 2, maxMarginUsd: 0, maxLockZ: 0,
+    };
+    // |z| far above the old 1.2 ceiling, and a margin well past $2.
+    const decided = { ...tie(), marginUsd: 12, z: 4.8 };
+    const d = planContestedEntry(inputs({ lock: decided, config: cfg }));
+    expect(String(d.blockedBy)).not.toMatch(/already decided/);
+    // The floor still bites below it.
+    const thin = { ...tie(), marginUsd: 0.5, z: 0.2 };
+    expect(planContestedEntry(inputs({ lock: thin, config: cfg })).blockedBy).toMatch(/floor/);
+  });
+
+  it('treats a zero margin ceiling as no ceiling', () => {
+    // A floor and a ceiling are alternatives; requiring both to be set would
+    // mean inventing a number for whichever one is not wanted.
+    const cfgNoCap = {
+      ...DEFAULT_LAST_ENTRY_CONFIG.contested,
+      minSecondsToExpiry: 2.5, maxSecondsToExpiry: 90, maxMarginUsd: 0, minMarginUsd: 0,
+    };
+    const wide = { ...tie(), marginUsd: 40, z: 0.3 };
+    // Null is the stronger result — not blocked at all — so the assertion has
+    // to tolerate it rather than demand a string to match against.
+    expect(String(planContestedEntry(inputs({ lock: wide, config: cfgNoCap })).blockedBy)).not.toMatch(/too settled/);
+  });
+
   it('caps the margin in dollars, not only in units of its own uncertainty', () => {
     // `maxLockZ` scales with the model's sd, so a wide sd lets a large margin
     // through while the z-score still reads "contested". Over recorded tape
@@ -718,8 +815,10 @@ describe('contested entry — buying the side the book abandoned', () => {
     expect(d.blockedBy).toMatch(/margin \$12/);
     expect(d.intent).toBeNull();
 
-    // Inside the cap, the same window is tradable again.
-    const inside = { ...tie(), marginUsd: 2.5, z: 0.4 };
+    // Inside the cap, the same window is tradable again. Taken from the config
+    // rather than written out, so tightening the cap does not silently turn
+    // this into a second copy of the case above.
+    const inside = { ...tie(), marginUsd: DEFAULT_LAST_ENTRY_CONFIG.contested.maxMarginUsd / 2, z: 0.4 };
     expect(planContestedEntry(inputs({ lock: inside })).blockedBy).toBeNull();
   });
 
@@ -741,6 +840,35 @@ describe('contested entry — buying the side the book abandoned', () => {
     expect(d.blockedBy).toMatch(/already decided|too settled/);
   });
 
+  it('stops applying the price cap when the side is inverted', () => {
+    // The cap bounds the leg the model picked. When the caller buys the other
+    // one, that leg is never bought — so a 15c cap would only be a window
+    // filter meaning "the opposite side must cost at least 85c".
+    const book = mkBook(0.55); // cheapest side is 0.45, far above a 15c cap
+    const capped = planContestedEntry(
+      inputs({
+        record: mkRecord({ book }), prices: impliedPrices(book),
+        config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minSecondsToExpiry: 2.5, maxEntryPrice: 0.15, minEdge: 0.01 },
+      }),
+    );
+    expect(capped.blockedBy).toMatch(/cap/);
+
+    const inverted = planContestedEntry(
+      inputs({
+        record: mkRecord({ book }), prices: impliedPrices(book),
+        config: {
+          ...DEFAULT_LAST_ENTRY_CONFIG.contested,
+          minSecondsToExpiry: 2.5, maxEntryPrice: 0.15, minEdge: 0.01, invertSide: true,
+        },
+      }),
+    );
+    // Past the cap and on to the next gate. Asserted as "not the cap" plus
+    // "reached the edge check" rather than "produces an intent": the edge bar
+    // is a separate control and this case is not about whether it clears.
+    expect(inverted.blockedBy).not.toMatch(/cap/);
+    expect(inverted.blockedBy).toMatch(/edge/);
+  });
+
   it('refuses to pay above the price cap even with edge on the table', () => {
     // A book at 0.55/0.45 leaves a real edge against a 0.5 model, but the
     // cheapest side costs 0.45 — above the cap, so the asymmetry is gone.
@@ -749,7 +877,7 @@ describe('contested entry — buying the side the book abandoned', () => {
       inputs({
         record: mkRecord({ book }),
         prices: impliedPrices(book),
-        config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxEntryPrice: 0.4, minEdge: 0.01 },
+        config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minSecondsToExpiry: 2.5, maxEntryPrice: 0.4, minEdge: 0.01 },
       }),
     );
     expect(d.intent).toBeNull();
@@ -767,7 +895,7 @@ describe('contested entry — buying the side the book abandoned', () => {
       inputs({
         record: mkRecord({ book }),
         prices: impliedPrices(book),
-        config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxEntryPrice: 0.5 },
+        config: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minSecondsToExpiry: 2.5, maxEntryPrice: 0.5 },
       }),
     );
     expect(d.intent).toBeNull();
@@ -812,7 +940,17 @@ describe('contested entry — buying the side the book abandoned', () => {
 
 describe('contested entry — the TWAP margin is priced into the decision', () => {
   const CLOSE = 1_800_000_000_000;
-  const cfg = DEFAULT_LAST_ENTRY_CONFIG.contested;
+  // Band, margin cap and price cap all pinned: this block is about how the
+  // margin's *direction* is priced into the decision. Its cases use a $2 lean
+  // and a 20c side, so inheriting the live gates would make them fail on
+  // "too settled" and "above the cap" — correct behaviour, different tests.
+  const cfg = {
+    ...DEFAULT_LAST_ENTRY_CONFIG.contested,
+    minSecondsToExpiry: 2.5,
+    maxSecondsToExpiry: 90,
+    maxMarginUsd: 3,
+    maxEntryPrice: 0.4,
+  };
 
   const book = (yesAsk: number, size = 800): MarketBook => ({
     ts: CLOSE - 12_000, marketId: 'm1',

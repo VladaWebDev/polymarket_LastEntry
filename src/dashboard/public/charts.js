@@ -28,7 +28,7 @@ const BOUNDARY = '#2b3648';
  *   closes?: number[],
  *   bands?: {from:number, to:number, fill:string, label?:string}[],
  *   hlines?: {value:number, color:string, dash?:number[], label?:string}[],
- *   marks?: {t:number, value:number, color:string, r?:number, label?:string}[],
+ *   marks?: {t:number, value:number, color:string, r?:number, label?:string, square?:boolean}[],
  *   tMin?: number, tMax?: number,
  *   format: (v:number)=>string,
  *   yMin?: number, yMax?: number,
@@ -80,6 +80,16 @@ export function drawChart(canvas, cfg) {
       // The strike belongs on the scale even when price never reached it.
       if (cfg.yMin === undefined && hl.value < lo) lo = hl.value;
       if (cfg.yMax === undefined && hl.value > hi) hi = hl.value;
+    }
+    // Marks set the scale too, or they are silently culled for falling outside
+    // it. An entry is always at the *ask* while the line it belongs to is the
+    // *mid*, so a mark sits just outside the series by construction — and the
+    // one that vanishes is the trade, which is the thing worth seeing.
+    for (const m of cfg.marks ?? []) {
+      if (!Number.isFinite(m.value)) continue;
+      if (m.t < tStart || m.t > tEnd) continue;
+      if (cfg.yMin === undefined && m.value < lo) lo = m.value;
+      if (cfg.yMax === undefined && m.value > hi) hi = m.value;
     }
   }
   if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
@@ -218,7 +228,14 @@ export function drawChart(canvas, cfg) {
     const xx = x(m.t);
     const yy = y(m.value);
     ctx.beginPath();
-    ctx.arc(xx, yy, m.r ?? 3.5, 0, Math.PI * 2);
+    // A square reads as a different series at a glance, which a second colour
+    // alone does not once several marks overlap.
+    if (m.square) {
+      const r = m.r ?? 3.5;
+      ctx.rect(xx - r, yy - r, r * 2, r * 2);
+    } else {
+      ctx.arc(xx, yy, m.r ?? 3.5, 0, Math.PI * 2);
+    }
     ctx.fillStyle = m.color;
     ctx.fill();
     // A ring keeps the dot legible where it overlaps a line of similar colour.

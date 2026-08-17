@@ -56,6 +56,24 @@ const MIME: Record<string, string> = {
 export interface DashboardTrailSource {
   /** Decision trail for the window closing at `closeTime`, or null. */
   windowTrail(closeTime: number): unknown;
+  /**
+   * The shadow's fills in that window.
+   *
+   * Served with the trail rather than in the 4 Hz snapshot: it is only ever
+   * wanted for the one window being inspected, and the shadow trades a
+   * minority of them.
+   */
+  shadowFills?(closeTime: number): readonly unknown[];
+  /** The shadow's own decision trail for that window. */
+  shadowTrail?(closeTime: number): unknown;
+  /**
+   * A page of every resolved window, newest first.
+   *
+   * Served on demand rather than pushed: the snapshot goes out at 4 Hz and
+   * carries only the most recent windows, while this can be thousands of rows
+   * that change once every five minutes.
+   */
+  journalPage?(offset: number, limit: number): { rows: readonly unknown[]; total: number };
 }
 
 export interface DashboardCommands {
@@ -213,7 +231,27 @@ export class DashboardServer {
       if (trail === null) {
         return send(res, 404, MIME['.json'] as string, JSON.stringify({ error: 'no trail for that window' }));
       }
-      return send(res, 200, MIME['.json'] as string, JSON.stringify(trail));
+      // Merged into the trail payload so the popup keeps one fetch.
+      const shadowFills = this.deps.trails?.shadowFills?.(close) ?? [];
+      const shadowTrail = this.deps.trails?.shadowTrail?.(close) ?? null;
+      return send(
+        res,
+        200,
+        MIME['.json'] as string,
+        JSON.stringify({ ...(trail as Record<string, unknown>), shadowFills, shadowTrail }),
+      );
+    }
+    if (url.pathname === '/api/journal') {
+      const page = this.deps.trails?.journalPage;
+      if (!page) return send(res, 404, MIME['.json'] as string, JSON.stringify({ error: 'not available' }));
+      const offset = Number(url.searchParams.get('offset') ?? '0');
+      const limit = Number(url.searchParams.get('limit') ?? '60');
+      // Rejected rather than coerced: a NaN offset silently becomes page one,
+      // which looks like the pager is stuck rather than like a bad request.
+      if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(limit) || limit <= 0 || limit > 500) {
+        return send(res, 400, MIME['.json'] as string, JSON.stringify({ error: 'bad offset or limit' }));
+      }
+      return send(res, 200, MIME['.json'] as string, JSON.stringify(page(offset, limit)));
     }
     if (url.pathname === '/api/health') {
       return send(res, 200, MIME['.json'] as string, JSON.stringify({ ok: true, ts: this.deps.clock.now() }));

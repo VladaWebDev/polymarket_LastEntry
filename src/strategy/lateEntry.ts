@@ -308,6 +308,14 @@ export function planLateEntry(inputs: LateEntryInputs): LateEntryDecision {
   if (prices.inconsistency > 0.05) return block('YES/NO books inconsistent', LOCKED);
 
   const outcome: Outcome = lock.pUp >= 0.5 ? 'YES' : 'NO';
+  // Never opposite an existing position in this window: `pUp` can cross 0.5
+  // mid-window, and buying the other leg then leaves the bot long both. A
+  // matched pair redeems for $1 having cost two asks and two fees, so the
+  // matched portion is a guaranteed loss. Adding to the held side is fine.
+  const opposite = outcome === 'YES' ? inputs.position.no.qty : inputs.position.yes.qty;
+  if (opposite > 0) {
+    return block(`already holding ${outcome === 'YES' ? 'NO' : 'YES'} in this window`, LOCKED);
+  }
   const pWin = outcome === 'YES' ? lock.pUp : 1 - lock.pUp;
   const ask = outcome === 'YES' ? prices.yesAsk : prices.noAsk;
   const askSize = outcome === 'YES' ? prices.yesAskSize : prices.noAskSize;

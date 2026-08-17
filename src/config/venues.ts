@@ -220,7 +220,19 @@ export function mergeConfig<T>(base: T, override: DeepPartial<T> | undefined): T
  * operator would believe a limit was applied when it was not. Keys starting
  * with `_` are treated as comments, since JSON has none.
  */
+/**
+ * Paths whose contents are free-form and must not be key-checked.
+ *
+ * `shadow.overrides` is a `Partial<ContestedEntryConfig>` whose default is `{}`,
+ * so every key an operator writes there looks unknown against the schema — the
+ * check refused to start the bot over a config that was entirely valid. The
+ * keys are still typed at compile time; what is waived is only the runtime
+ * comparison against an empty default.
+ */
+const FREE_FORM_PATHS: ReadonlySet<string> = new Set(['shadow.overrides']);
+
 export function unknownKeys(candidate: unknown, schema: unknown, path = ''): string[] {
+  if (FREE_FORM_PATHS.has(path)) return [];
   if (
     candidate === null ||
     typeof candidate !== 'object' ||

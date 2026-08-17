@@ -19,7 +19,7 @@
  * cost the record of the position it was holding.
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Logger } from '../core/logger.js';
 import { nullLogger } from '../core/logger.js';
@@ -120,8 +120,130 @@ export class Journal {
   }
 }
 
+/**
+ * Read back the most recent `limit` entries.
+ *
+ * A restart otherwise reports a session that has traded nothing, which is not
+ * what happened — the windows resolved, the money moved, and only the process
+ * memory went away. The file is the record; this is how it is picked back up.
+ *
+ * A torn final line is expected after a hard kill and is skipped rather than
+ * thrown on: refusing to start because the last write was interrupted would
+ * turn a cosmetic loss into an outage.
+ */
+export function loadJournal(path: string, limit: number): JournalEntry[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return []; // no file yet is the normal first run
+  }
+  const out: JournalEntry[] = [];
+  for (const line of text.split('\n').filter((l) => l.length > 0).slice(-limit)) {
+    try {
+      const e = JSON.parse(line) as JournalEntry;
+      if (e && typeof e.closeTime === 'number' && typeof e.marketId === 'string') out.push(e);
+    } catch {
+      /* skip */
+    }
+  }
+  return out.sort((a, b) => a.closeTime - b.closeTime);
+}
+
+/**
+ * One page of the journal, newest first.
+ *
+ * Reads the file rather than the in-memory list: the process only holds what
+ * it recovered at startup plus what it has seen since, while the file is every
+ * window the bot has ever resolved — which is what "all windows" means.
+ *
+ * The whole file is parsed per request. At ~750 bytes a row that is a
+ * millisecond per 10k windows, and the alternative is an index to keep
+ * consistent with an append-only file that a second process may also be
+ * writing.
+ */
+export function readJournalPage(
+  path: string,
+  offset: number,
+  limit: number,
+): { rows: JournalEntry[]; total: number } {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return { rows: [], total: 0 };
+  }
+  const lines = text.split('\n').filter((l) => l.length > 0);
+  const rows: JournalEntry[] = [];
+  for (const line of lines) {
+    try {
+      const e = JSON.parse(line) as JournalEntry;
+      if (e && typeof e.closeTime === 'number') rows.push(e);
+    } catch {
+      /* a torn final line after a hard kill */
+    }
+  }
+  rows.sort((a, b) => b.closeTime - a.closeTime);
+  const from = Math.max(0, Math.floor(offset));
+  return { rows: rows.slice(from, from + Math.max(1, Math.floor(limit))), total: rows.length };
+}
+
+/**
+ * What the traded windows add up to, in the terms the comparison table shows.
+ *
+ * Separate from {@link summarise} because that counts a *window* as won when
+ * its P&L is positive, while a position is won when the side bought settled —
+ * different questions, and in contested mode they disagree.
+ */
+export interface TradedAggregate {
+  readonly trades: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly shares: number;
+  readonly stakedUsd: number;
+  readonly feesUsd: number;
+  /** After fees, matching how the shadow reports itself. */
+  readonly netPnlUsd: number;
+  /** Share-weighted mean price — the accuracy the stake had to beat. */
+  readonly avgPrice: number | null;
+  readonly winRate: number | null;
+}
+
+export function aggregateTraded(rows: readonly JournalEntry[]): TradedAggregate {
+  let trades = 0, wins = 0, losses = 0, shares = 0, staked = 0, fees = 0, net = 0;
+  for (const e of rows) {
+    if (!e.traded || e.shares <= 0 || e.avgPrice === null) continue;
+    trades++;
+    shares += e.shares;
+    staked += e.avgPrice * e.shares;
+    fees += e.feesUsd;
+    net += e.pnlUsd - e.feesUsd;
+    if (e.tradedSideWon === true) wins++;
+    else if (e.tradedSideWon === false) losses++;
+  }
+  const scored = wins + losses;
+  return {
+    trades, wins, losses, shares,
+    stakedUsd: staked,
+    feesUsd: fees,
+    netPnlUsd: net,
+    avgPrice: shares > 0 ? staked / shares : null,
+    winRate: scored > 0 ? wins / scored : null,
+  };
+}
+
 /** Running tally over journal entries, for the console summary. */
 export interface JournalSummary {
+  /**
+   * P&L after fees — what the session actually made.
+   *
+   * `pnlUsd` below is the resolution P&L *gross* of fees, because that is what
+   * `Portfolio.resolve` returns and what each journal row stores; the entry fee
+   * is booked separately at fill time. Reporting the gross figure as "P&L"
+   * overstated every result by the fee bill, so the net one is named
+   * unambiguously and is what every display uses.
+   */
+  readonly netPnlUsd: number;
   readonly windows: number;
   readonly traded: number;
   readonly wins: number;
@@ -183,6 +305,7 @@ export function summarise(entries: readonly JournalEntry[]): JournalSummary {
   }
 
   return {
+    netPnlUsd: pnlUsd - feesUsd,
     windows: entries.length,
     traded,
     wins,

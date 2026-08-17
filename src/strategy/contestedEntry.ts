@@ -108,6 +108,33 @@ export interface ContestedEntryConfig {
    * estimate. Both apply; the tighter one wins.
    */
   readonly maxMarginUsd: number;
+  /**
+   * Smallest `|E[X(T)] - X(0)|` worth acting on, in USD.
+   *
+   * The mirror of {@link maxMarginUsd}, and the one that matters when the side
+   * is inverted: there the bot buys what the model does *not* favour, so a
+   * window the model has no view on is a coin flip bought at the market's
+   * price with a fee on top. Requiring a floor means only taking the other
+   * side of a view the model actually holds.
+   *
+   * 0 disables it.
+   */
+  readonly minMarginUsd: number;
+  /**
+   * Buy the **opposite** leg to the one the model picked.
+   *
+   * The strategy chooses a cheap side it believes is underpriced; with this on,
+   * the bot buys the expensive side instead. It is the "reverse of live" the
+   * shadow runs, promoted to the thing that trades.
+   *
+   * The price and size cannot carry over: the chosen side costs ~15c and its
+   * opposite ~85c, so the limit and the share count are re-derived against the
+   * notional cap. {@link maxEntryPrice} does not apply to the inverted leg —
+   * buying it expensively is the point — so the only price bound is a 0.99
+   * sanity ceiling that stops a leg with no real offer booking a near-certain
+   * dollar for a cent.
+   */
+  readonly invertSide: boolean;
   /** Minimum edge per share after fees, in probability units. */
   readonly minEdge: number;
   /**
@@ -249,11 +276,24 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
 
   // -- 4. is the outcome genuinely still open? ------------------------------
   // The inverse of the decided-outcome path: this one wants uncertainty.
-  if (Math.abs(lock.z) > cfg.maxLockZ) {
+  // 0 disables it, the same convention `maxMarginUsd` uses. The two are both
+  // ceilings on how decided a window may be — one in units of the model's own
+  // uncertainty, one in dollars — and running a dollar *floor* against a z
+  // *ceiling* leaves only a narrow slot between them, which is rarely what an
+  // operator setting a floor intends.
+  if (cfg.maxLockZ > 0 && Math.abs(lock.z) > cfg.maxLockZ) {
     return block(`z ${lock.z.toFixed(2)} — the outcome is already decided`);
   }
-  if (Math.abs(lock.marginUsd) > cfg.maxMarginUsd) {
+  // 0 disables the ceiling — a floor and a ceiling are alternatives here, and
+  // requiring both to be set would mean inventing a number for whichever one
+  // the operator does not want.
+  if (cfg.maxMarginUsd > 0 && Math.abs(lock.marginUsd) > cfg.maxMarginUsd) {
     return block(`margin $${Math.abs(lock.marginUsd).toFixed(1)} — too settled`);
+  }
+  if (Math.abs(lock.marginUsd) < cfg.minMarginUsd) {
+    return block(
+      `margin $${Math.abs(lock.marginUsd).toFixed(1)} below the $${cfg.minMarginUsd} floor — no view to take the other side of`,
+    );
   }
   if (Math.abs(lock.flipMoveUsd) > cfg.maxFlipMoveUsd) {
     return block(`needs $${Math.abs(lock.flipMoveUsd).toFixed(0)} to flip — too settled`);
@@ -276,6 +316,20 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
     required: number;
   }[] = [];
   for (const outcome of ['YES', 'NO'] as const) {
+    // Never opposite an existing position in the same window.
+    //
+    // The margin crosses zero constantly in the near-ties this mode trades, so
+    // without this the model flips side mid-window and the bot ends up long
+    // both legs. A matched YES+NO pair redeems for exactly $1 while costing
+    // two asks that sum to more than $1 plus two taker fees, so the matched
+    // portion is a guaranteed loss — and the journal hides it, recording only
+    // the last fill's outcome. Seen on 3 of 23 traded windows over one tape
+    // (`YES 406 + NO 15`, `YES 8 + NO 640`, `YES 198 + NO 295`).
+    //
+    // Adding to the side already held stays allowed; only reversing is not.
+    const opposite = outcome === 'YES' ? inputs.position.no.qty : inputs.position.yes.qty;
+    if (opposite > 0) continue;
+
     const ask = outcome === 'YES' ? prices.yesAsk : prices.noAsk;
     const size = outcome === 'YES' ? prices.yesAskSize : prices.noAskSize;
     if (ask === null || size <= 0) continue;
@@ -300,9 +354,16 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
 
   // The price cap is the risk control, so it is checked before the edge: a
   // 40c edge on a 0.70 share is still a 70c loss when it goes wrong.
-  if (best.ask > cfg.maxEntryPrice) {
+  //
+  // It bounds the price of *this* side, so when the caller inverts it is
+  // bounding a leg that never gets bought — a 15c cap there only means "the
+  // other leg must cost at least 85c", which is a window filter wearing a risk
+  // control's name. Inverted entries are bounded by their own notional cap and
+  // by the 0.99 ceiling applied where the swap happens.
+  const priceCap = cfg.invertSide ? 0.99 : cfg.maxEntryPrice;
+  if (best.ask > priceCap) {
     return block(
-      `cheapest side is ${(best.ask * 100).toFixed(0)}c, above the ${(cfg.maxEntryPrice * 100).toFixed(0)}c cap`,
+      `cheapest side is ${(best.ask * 100).toFixed(0)}c, above the ${(priceCap * 100).toFixed(0)}c cap`,
       CONTESTED,
     );
   }
@@ -332,11 +393,11 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
   // -- 7. price and size ----------------------------------------------------
   const limitPrice = clamp(
     roundDownToTick(
-      Math.min(best.pWin - feePerShare(best.ask, 'TAKER', inputs.fees) - best.required, cfg.maxEntryPrice),
+      Math.min(best.pWin - feePerShare(best.ask, 'TAKER', inputs.fees) - best.required, priceCap),
       inputs.tickSize,
     ),
     best.ask,
-    cfg.maxEntryPrice,
+    priceCap,
   );
   const leg = best.outcome === 'YES' ? record.book?.yes : record.book?.no;
   if (!leg) return block('no book', CONTESTED);
@@ -375,7 +436,12 @@ export function planContestedEntry(inputs: ContestedEntryInputs): ContestedEntry
     // How undecided the window is, as a [0,1] score. Deliberately not the
     // model's probability: the position's merit here is that the outcome is
     // open, not that the model is confident.
-    confidence: clamp(1 - Math.abs(lock.z) / Math.max(cfg.maxLockZ, 1e-9), 0, 1),
+    // With the z ceiling disabled there is no scale to express confidence
+    // against, so it falls back to the model's own distance from a coin flip.
+    confidence:
+      cfg.maxLockZ > 0
+        ? clamp(1 - Math.abs(lock.z) / cfg.maxLockZ, 0, 1)
+        : clamp(Math.abs(lock.pUp - 0.5) * 2, 0, 1),
     urgency: 1,
   };
 

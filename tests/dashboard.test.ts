@@ -6,8 +6,9 @@ import { PaperGateway } from '../src/execution/paperGateway.js';
 import { DashboardServer, type DashboardConfig } from '../src/dashboard/server.js';
 import { DashboardState } from '../src/dashboard/state.js';
 import { ChartHistory } from '../src/dashboard/history.js';
-import { TrailArchive, TrailStore, TRAIL_WINDOWS } from '../src/lastentry/trail.js';
-import { JOURNAL_VIEW_ROWS } from '../src/lastentry/journal.js';
+import { TrailArchive, TrailStore, TRAIL_WINDOWS, TRAIL_RECORD_WITHIN_SEC } from '../src/lastentry/trail.js';
+import { JOURNAL_VIEW_ROWS, readJournalPage } from '../src/lastentry/journal.js';
+import { ShadowRun, appendShadow, loadShadow } from '../src/lastentry/shadow.js';
 import { LastEntryBot } from '../src/lastentry/bot.js';
 import { DEFAULT_LAST_ENTRY_CONFIG, loadLastEntryConfig } from '../src/lastentry/config.js';
 import type { DataFeed, FeedHealth } from '../src/data/types.js';
@@ -28,6 +29,8 @@ function buildBot(clock: ManualClock): LastEntryBot {
     ...DEFAULT_LAST_ENTRY_CONFIG,
     journalPath: '/tmp/le-dashboard-test.jsonl',
     trailPath: `/tmp/le-dashboard-test-trails-${process.pid}.jsonl`,
+    shadowPath: `/tmp/le-dashboard-test-shadow-${process.pid}.jsonl`,
+    shadowTrailPath: `/tmp/le-dashboard-test-shadowtrail-${process.pid}.jsonl`,
   };
   const gateway = new PaperGateway({ clock, execution: DEFAULT_PAPER_FILL, polymarket: config.polymarket });
   return new LastEntryBot({ config, clock, feed: new SilentFeed(), gateway });
@@ -404,6 +407,42 @@ describe('per-window decision trail', () => {
   });
 });
 
+describe('the journal endpoint pages over every window', () => {
+  const path = `/tmp/le-journal-page-${process.pid}.jsonl`;
+  const row = (closeTime: number) => JSON.stringify({ closeTime, slug: `w${closeTime}`, marketId: 'm', traded: false });
+
+  afterEach(() => {
+    try { unlinkSync(path); } catch { /* never written */ }
+  });
+
+  it('returns newest first, with the true total', () => {
+    for (let i = 0; i < 5; i++) appendFileSync(path, `${row(1000 + i * 100)}\n`, 'utf8');
+    const page = readJournalPage(path, 0, 2);
+    expect(page.total).toBe(5);
+    expect(page.rows).toHaveLength(2);
+    // Newest first: the pager's first page must be the most recent windows.
+    expect(page.rows[0]?.closeTime).toBe(1400);
+    expect(page.rows[1]?.closeTime).toBe(1300);
+  });
+
+  it('walks to the end without repeating or dropping a row', () => {
+    for (let i = 0; i < 7; i++) appendFileSync(path, `${row(1000 + i * 100)}\n`, 'utf8');
+    const seen: number[] = [];
+    for (let off = 0; off < 7; off += 3) seen.push(...readJournalPage(path, off, 3).rows.map((r) => r.closeTime));
+    expect(seen).toHaveLength(7);
+    expect(new Set(seen).size).toBe(7);
+  });
+
+  it('reports nothing rather than throwing when there is no journal yet', () => {
+    expect(readJournalPage(`/tmp/le-absent-${process.pid}.jsonl`, 0, 10)).toEqual({ rows: [], total: 0 });
+  });
+
+  it('skips a torn final line from a hard kill', () => {
+    appendFileSync(path, `${row(1000)}\n{"closeTime":11`, 'utf8');
+    expect(readJournalPage(path, 0, 10).total).toBe(1);
+  });
+});
+
 describe('the trail endpoint', () => {
   it('serves a window by close time and 404s an unknown one', async () => {
     const clock = new ManualClock(1_000);
@@ -431,15 +470,18 @@ describe('the trail endpoint', () => {
   });
 });
 
-describe('the trail records only the last minute', () => {
+describe('the trail records only the entry band', () => {
+  const W = TRAIL_RECORD_WITHIN_SEC;
+
   it('drops routine looks from before the entry band', () => {
     const store = new TrailStore();
-    store.note('m', 'slug', 300_000 - 300_000, 300_000);
-    // 4 minutes out: nothing can be decided, so nothing is worth explaining.
+    store.note('m', 'slug', 0, 300_000);
+    // Far out: nothing can be decided, so nothing is worth explaining.
     expect(store.look('m', { ts: 60_000, tau: 240, kind: 'look', book: 0.5 })).toBe(false);
-    expect(store.look('m', { ts: 239_000, tau: 61, kind: 'look', book: 0.5 })).toBe(false);
-    // Inside the recorded minute.
-    expect(store.look('m', { ts: 241_000, tau: 59, kind: 'look', book: 0.4 })).toBe(true);
+    // Bounds taken from the constant, not written out: the band has moved once
+    // already and a hardcoded edge silently stops testing the boundary.
+    expect(store.look('m', { ts: 300_000 - (W + 1) * 1000, tau: W + 1, kind: 'look', book: 0.5 })).toBe(false);
+    expect(store.look('m', { ts: 300_000 - (W - 1) * 1000, tau: W - 1, kind: 'look', book: 0.4 })).toBe(true);
     expect(store.get('m')?.events).toHaveLength(1);
   });
 
@@ -467,7 +509,7 @@ describe('the trail records only the last minute', () => {
 });
 
 describe('the price series covers the whole window, not just the entry band', () => {
-  it('records the book for all five minutes while events stay in the last one', () => {
+  it('records the book for all five minutes while events stay in the band', () => {
     const store = new TrailStore();
     const CLOSE = 300_000;
     store.note('m', 'slug', CLOSE - 300_000, CLOSE);
@@ -477,8 +519,8 @@ describe('the price series covers the whole window, not just the entry band', ()
       store.look('m', { ts, tau: s, kind: 'look', book: 0.405 });
     }
     const t = store.byCloseTime(CLOSE);
-    // Events are trimmed to the last minute; prices are not.
-    expect(t?.events.length).toBeLessThanOrEqual(62);
+    // Events are trimmed to the band; prices are not.
+    expect(t?.events.length).toBeLessThanOrEqual(TRAIL_RECORD_WITHIN_SEC + 2);
     expect(t?.prices.length).toBeGreaterThan(290);
     // The series must reach back to the open, or the chart cannot draw it.
     expect(t?.prices[0]?.[0]).toBeLessThanOrEqual(CLOSE - 295_000);
@@ -509,6 +551,42 @@ describe('the price series covers the whole window, not just the entry band', ()
     for (const t of archive.load(TRAIL_WINDOWS)) back.restore(t);
     expect(back.byCloseTime(300_000)?.prices).toHaveLength(2);
     expect(back.byCloseTime(300_000)?.openTime).toBe(0);
+    unlinkSync(path);
+  });
+});
+
+describe('a shadow window keeps its entry points across a restart', () => {
+  it('round-trips the individual fills, not just the summary', () => {
+    const path = `/tmp/le-shadowfills-${process.pid}.jsonl`;
+    const row = {
+      closeTime: 300_000,
+      traded: true,
+      outcome: 'NO' as const,
+      shares: 120,
+      avgPrice: 0.82,
+      pnlUsd: 21.6,
+      won: true,
+      feesUsd: 1.2,
+      blockedBy: null,
+      fills: [{ marketId: 'm', ts: 250_000, outcome: 'NO' as const, shares: 120, price: 0.82, feeUsd: 1.2, won: true }],
+    };
+    appendShadow(path, row);
+
+    // A fresh process: the summary alone would leave the chart with a position
+    // and no marks to draw for it.
+    const back = new ShadowRun('r', DEFAULT_LAST_ENTRY_CONFIG.contested, 10_000, 0, DEFAULT_LAST_ENTRY_CONFIG.money, 0);
+    back.hydrate(loadShadow(path, 10));
+    const fills = back.fillsFor(300_000);
+    expect(fills).toHaveLength(1);
+    expect(fills[0]?.price).toBeCloseTo(0.82, 9);
+    expect(fills[0]?.outcome).toBe('NO');
+    // Restored fills must not be counted again — the summary already carries
+    // their P&L.
+    expect(back.summary().pnlUsd).toBeCloseTo(21.6, 9);
+    // ...and the fee has to come back with them. It is the one figure that used
+    // to reset silently, leaving a restored session reporting real trades and
+    // real stake against almost no cost.
+    expect(back.summary().feesUsd).toBeCloseTo(1.2, 9);
     unlinkSync(path);
   });
 });

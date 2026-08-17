@@ -9,11 +9,12 @@ import { DEFAULT_PAPER_FILL } from '../src/config/venues.js';
 import { LastEntryBot } from '../src/lastentry/bot.js';
 import {
   DEFAULT_LAST_ENTRY_CONFIG,
+  liveModeBlockers,
   loadLastEntryConfig,
   validateLastEntryConfig,
   type LastEntryBotConfig,
 } from '../src/lastentry/config.js';
-import { summarise, type JournalEntry } from '../src/lastentry/journal.js';
+import { aggregateTraded, summarise, type JournalEntry } from '../src/lastentry/journal.js';
 import { LastEntryRisk } from '../src/lastentry/risk.js';
 import { RealisedVolatility } from '../src/lastentry/volatility.js';
 import type { DataFeed, FeedHealth } from '../src/data/types.js';
@@ -149,6 +150,160 @@ describe('risk gate', () => {
 
 // --------------------------------------------------------------------------
 
+describe('live mode refuses to start unless it is meant to', () => {
+  const live = (over: Partial<LastEntryBotConfig> = {}): LastEntryBotConfig => ({
+    ...DEFAULT_LAST_ENTRY_CONFIG,
+    mode: 'live',
+    polymarket: {
+      ...DEFAULT_LAST_ENTRY_CONFIG.polymarket,
+      privateKey: '0x' + 'a'.repeat(64), apiKey: 'k', apiSecret: 's',
+      apiPassphrase: 'p', funderAddress: '0x' + 'b'.repeat(40),
+    },
+    money: { ...DEFAULT_LAST_ENTRY_CONFIG.money, maxLiveNotionalUsd: 25 },
+    contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxNotionalUsd: 25 },
+    liveConfirmed: true,
+    ...over,
+  });
+
+  const KEY = '0x' + 'a'.repeat(64);
+
+  it('rejects credentials left as the .env.example placeholder', () => {
+    // A copied-but-unedited .env satisfies a truthiness check while producing
+    // auth failures at the venue — the one thing this gate exists to catch.
+    const errs = liveModeBlockers(live({
+      polymarket: {
+        ...DEFAULT_LAST_ENTRY_CONFIG.polymarket,
+        privateKey: KEY, apiKey: '<value>', apiSecret: '<value>',
+        apiPassphrase: '<value>', funderAddress: '0x' + 'b'.repeat(40),
+      },
+    }));
+    expect(errs.filter((e) => e.includes('placeholder'))).toHaveLength(3);
+  });
+
+  it('rejects a malformed private key rather than failing at the first order', () => {
+    const errs = liveModeBlockers(live({
+      polymarket: {
+        ...DEFAULT_LAST_ENTRY_CONFIG.polymarket,
+        privateKey: `${KEY}xyz`, apiKey: 'k', apiSecret: 's',
+        apiPassphrase: 'p', funderAddress: '0x' + 'b'.repeat(40),
+      },
+    }));
+    expect(errs.join(' ')).toMatch(/privateKey is malformed/);
+    // The length is named, the key never is.
+    expect(errs.join(' ')).not.toContain(KEY);
+  });
+
+  it('rejects a funder address that is not an address', () => {
+    const errs = liveModeBlockers(live({
+      polymarket: {
+        ...DEFAULT_LAST_ENTRY_CONFIG.polymarket,
+        privateKey: KEY, apiKey: 'k', apiSecret: 's', apiPassphrase: 'p', funderAddress: '0xnope',
+      },
+    }));
+    expect(errs.join(' ')).toMatch(/not a 20-byte hex address/);
+  });
+
+  it('gives a live session its own record files', () => {
+    // Paper and live otherwise share one journal, interleaved with nothing to
+    // tell them apart — and the journal is recovered at startup, so a live run
+    // would open with paper's P&L as its own balance.
+    // Both need the oracle credentials, or validation fails before the paths
+    // are even reached.
+    const env = {
+      PM_PRIVATE_KEY: '0x' + 'a'.repeat(64), PM_API_KEY: 'k', PM_API_SECRET: 's',
+      PM_API_PASSPHRASE: 'p', PM_FUNDER_ADDRESS: '0x' + 'b'.repeat(40),
+      CHAINLINK_API_KEY: 'k', CHAINLINK_USER_SECRET: 's', CHAINLINK_BTC_TWAP60S_STREAM_ID: 'id',
+    } as NodeJS.ProcessEnv;
+    const paper = loadLastEntryConfig({ mode: 'paper' } as never, env);
+    const liveCfg = loadLastEntryConfig({ mode: 'live', liveConfirmed: true } as never, env);
+    for (const k of ['journalPath', 'trailPath', 'shadowPath', 'shadowTrailPath'] as const) {
+      expect(liveCfg[k], k).not.toBe(paper[k]);
+      expect(liveCfg[k], k).toMatch(/\.live\.jsonl$/);
+    }
+  });
+
+  it('says nothing about a paper session', () => {
+    expect(liveModeBlockers({ ...DEFAULT_LAST_ENTRY_CONFIG, mode: 'paper' })).toEqual([]);
+  });
+
+  it('accepts a fully configured, confirmed live run', () => {
+    expect(liveModeBlockers(live())).toEqual([]);
+  });
+
+  it('demands an explicit confirmation, not just the mode flag', () => {
+    // `mode` is settable from a config file; a stale one must not be able to
+    // start spending on its own.
+    expect(liveModeBlockers(live({ liveConfirmed: false })).join(' ')).toMatch(/confirm-live/);
+  });
+
+  it('refuses when the strategy cap exceeds the live ceiling', () => {
+    // Tuning the strategy against a backtest must not raise real-money risk
+    // as a side effect.
+    const cfg = live({ contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxNotionalUsd: 150 } });
+    expect(liveModeBlockers(cfg).join(' ')).toMatch(/exceeds the live cap/);
+  });
+
+  it('refuses a daily stop that can never fire', () => {
+    const cfg = live({ money: { ...DEFAULT_LAST_ENTRY_CONFIG.money, maxLiveNotionalUsd: 25, maxDailyLossUsd: 99_999 } });
+    expect(liveModeBlockers(cfg).join(' ')).toMatch(/can never fire/);
+  });
+
+  it('reports every blocker at once, not one per restart', () => {
+    const cfg = live({
+      liveConfirmed: false,
+      polymarket: { ...DEFAULT_LAST_ENTRY_CONFIG.polymarket, funderAddress: undefined },
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxNotionalUsd: 150 },
+    });
+    expect(liveModeBlockers(cfg).length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('traded aggregate — what the comparison table reports', () => {
+  const e = (over: Partial<JournalEntry>): JournalEntry => ({
+    closeTime: 0, slug: 's', marketId: 'm', closedAt: '', strike: S0, strikeSource: 'observed',
+    decidedAtTau: 8, expectedSettlement: S0, marginUsd: 1, flipMoveUsd: -3, lockedFraction: 0.7,
+    coverage: 1, pUp: 0.6, sigmaPerSqrtSec: 2e-4, basisUsd: 0, marketImplied: 0.8,
+    traded: true, outcome: 'NO', shares: 100, avgPrice: 0.2, feesUsd: 1, blockedBy: null,
+    suspect: false, winner: 'NO', settlementValue: S0, pnlUsd: 80, modelCorrect: null,
+    tradedSideWon: true, ...over,
+  });
+
+  it('scores the position, not the window', () => {
+    // `summarise` calls a window won when its P&L is positive; a *position* is
+    // won when the side bought settled. In contested mode they disagree.
+    const a = aggregateTraded([
+      e({ tradedSideWon: true, pnlUsd: 80, feesUsd: 1 }),
+      e({ tradedSideWon: false, pnlUsd: -20, feesUsd: 1 }),
+    ]);
+    expect(a.trades).toBe(2);
+    expect(a.wins).toBe(1);
+    expect(a.losses).toBe(1);
+    expect(a.netPnlUsd).toBeCloseTo(80 - 1 - 20 - 1, 9);
+  });
+
+  it('weights the break-even price by shares, not by trade', () => {
+    // A $150 window and a $15 one must not count equally: the figure is what
+    // the *stake* had to beat.
+    const a = aggregateTraded([
+      e({ shares: 900, avgPrice: 0.1 }),
+      e({ shares: 100, avgPrice: 0.9 }),
+    ]);
+    expect(a.avgPrice).toBeCloseTo((900 * 0.1 + 100 * 0.9) / 1000, 9);
+  });
+
+  it('ignores windows it never traded', () => {
+    const a = aggregateTraded([e({}), e({ traded: false, shares: 0, avgPrice: null, pnlUsd: 999 })]);
+    expect(a.trades).toBe(1);
+    expect(a.netPnlUsd).toBeCloseTo(79, 9);
+  });
+
+  it('reports no rate rather than zero when nothing is scored', () => {
+    const a = aggregateTraded([]);
+    expect(a.winRate).toBeNull();
+    expect(a.avgPrice).toBeNull();
+  });
+});
+
 describe('journal summary', () => {
   const entry = (over: Partial<JournalEntry>): JournalEntry => ({
     closeTime: 0, slug: 's', marketId: 'm', closedAt: '', strike: S0, strikeSource: 'observed',
@@ -217,7 +372,7 @@ describe('configuration', () => {
   });
 
   it('refuses an entry window that opens before the average does', () => {
-    expect(() => withOracle({ strategyMode: 'decided', strategy: { maxSecondsToExpiry: 60 } })).toThrow(
+    expect(() => withOracle({ strategyMode: 'decided', strategy: { maxSecondsToExpiry: 90 } })).toThrow(
       /twapWindowSec/,
     );
     // Contested may run outside the averaging window — there `E[X(T)] = S(t)`
@@ -279,8 +434,12 @@ describe('configuration', () => {
     expect(() => withOracle({ contested: { maxEntryPrice: 0.6 } })).toThrow(/asymmetry/);
   });
 
-  it('pins the TWAP window to the venue’s 30s stream', () => {
-    expect(DEFAULT_LAST_ENTRY_CONFIG.twapWindowSec).toBe(30);
+  it('pins the TWAP window to the venue’s 60s stream', () => {
+    // Not a preference: the market description names its resolution source as
+    // `btc-usd-twap-60s-streams`. Settling against the 30s stream disagreed
+    // with the venue on 5 of 45 recent windows — every one a near-tie, which
+    // is the only regime this bot enters.
+    expect(DEFAULT_LAST_ENTRY_CONFIG.twapWindowSec).toBe(60);
   });
 
   it('collects every problem rather than failing on the first', () => {
@@ -348,6 +507,8 @@ describe('LastEntryBot — end to end on a scripted window', () => {
       // Must be redirected too, or a test run appends simulated windows to the
       // live archive and the next real start restores them as history.
       trailPath: join(dir, 'trails.jsonl'),
+      shadowPath: join(dir, 'shadow.jsonl'),
+      shadowTrailPath: join(dir, 'shadow-trails.jsonl'),
       chainlink: { ...DEFAULT_LAST_ENTRY_CONFIG.chainlink, apiKey: 'k', userSecret: 's', settlementStreamId: 'i' },
       ...over,
     };
@@ -514,7 +675,7 @@ describe('LastEntryBot — end to end on a scripted window', () => {
       strategyMode: 'contested',
       // A shadow that can never enter isolates the one property that matters:
       // it must be scored on the same windows, and it must not touch the book.
-      shadow: { enabled: true, label: 'never', overrides: { minEdge: 0.99 } },
+      shadow: { enabled: true, label: 'never', mode: 'config' as const, overrides: { minEdge: 0.99 } },
     });
     // A window sitting on its strike, which is what contested mode trades: a
     // large move would be refused by the margin cap and prove nothing.
@@ -528,7 +689,7 @@ describe('LastEntryBot — end to end on a scripted window', () => {
     expect(shadow?.traded).toBe(0);
     expect(shadow?.pnlUsd).toBe(0);
     // The live side is entirely unaffected by the shadow's existence.
-    const solo = build({ strategyMode: 'contested', shadow: { enabled: false, label: '', overrides: {} } });
+    const solo = build({ strategyMode: 'contested', shadow: { enabled: false, label: '', mode: 'config' as const, overrides: {} } });
     await runWindow(solo, path, 0.8);
     expect(solo.bot.shadowSummary()).toBeNull();
     expect(h.bot.summary().pnlUsd).toBeCloseTo(solo.bot.summary().pnlUsd, 6);
@@ -541,12 +702,228 @@ describe('LastEntryBot — end to end on a scripted window', () => {
     const h = build({
       strategyMode: 'contested',
       contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minEdge: 0.99 },
-      shadow: { enabled: true, label: 'looser', overrides: { minEdge: 0.01 } },
+      shadow: { enabled: true, label: 'looser', mode: 'config' as const, overrides: { minEdge: 0.01 } },
     });
     const path = () => S0;
     await runWindow(h, path, 0.8);
     expect(h.bot.summary().traded).toBe(0);
     expect(h.bot.shadowSummary()?.traded).toBeGreaterThan(0);
+  });
+
+  it('recovers the journal, its P&L and its risk state across a restart', async () => {
+    const path = (sec: number) => S0 + 120 * Math.min(1, Math.max(0, sec / 200));
+    const first = build();
+    await runWindow(first, path, 0.8);
+    const before = first.bot.summary();
+    expect(before.windows).toBe(1);
+    const equityBefore = first.bot.equityUsd(CLOSE + 1);
+
+    // A new process against the same files: same journal, same paths.
+    const second = build({ journalPath: first.journalPath });
+    const after = second.bot.summary();
+    expect(after.windows).toBe(before.windows);
+    expect(after.traded).toBe(before.traded);
+    expect(after.pnlUsd).toBeCloseTo(before.pnlUsd, 6);
+    // Equity must carry the recovered loss, or a restart reads as having
+    // undone it — the portfolio alone only knows the fills it saw.
+    expect(second.bot.equityUsd(CLOSE + 1)).toBeCloseTo(equityBefore, 6);
+  });
+
+  it('does not let a restart clear a daily-loss stop', async () => {
+    const path = (sec: number) => S0 + 120 * Math.min(1, Math.max(0, sec / 200));
+    const first = build();
+    await runWindow(first, path, 0.8);
+    const journal = JSON.parse(readFileSync(first.journalPath, 'utf8').trim()) as JournalEntry;
+    // Only meaningful if that window actually lost money.
+    expect(journal.traded).toBe(true);
+
+    // A limit smaller than the loss already taken must still be tripped by a
+    // fresh process, or the stop is defeated by bouncing the bot.
+    const second = build({
+      journalPath: first.journalPath,
+      money: { ...DEFAULT_LAST_ENTRY_CONFIG.money, maxDailyLossUsd: Math.abs(journal.pnlUsd) / 2 },
+    });
+    const status = second.bot.riskStatus(journal.closeTime + 1_000);
+    // Net of fees: the fee was paid and belongs in the day's realised loss.
+    expect(status.realisedUsd).toBeCloseTo(journal.pnlUsd - journal.feesUsd, 6);
+  });
+
+  it('starts clean when there is no history to recover', () => {
+    const h = build({ journalPath: join(mkdtempSync(join(tmpdir(), 'le-')), 'absent.jsonl') });
+    expect(h.bot.summary().windows).toBe(0);
+    expect(h.bot.equityUsd(0)).toBeCloseTo(DEFAULT_LAST_ENTRY_CONFIG.money.bankrollUsd, 6);
+  });
+
+  it('mirrors the live entry onto the opposite side', async () => {
+    const h = build({
+      strategyMode: 'contested',
+      shadow: { enabled: true, label: 'reverse', mode: 'mirror' as const, overrides: {} },
+    });
+    const path = () => S0;
+    await runWindow(h, path, 0.8);
+
+    const live = JSON.parse(readFileSync(h.journalPath, 'utf8').trim()) as JournalEntry;
+    const sh = h.bot.shadowSummary();
+    expect(live.traded).toBe(true);
+    expect(sh?.traded).toBe(1);
+    // Opposite side of whatever the live bot bought, and scored the other way.
+    const mirrored = h.bot.shadowWindows(10)[0];
+    expect(mirrored?.outcome).not.toBe(live.outcome);
+    expect(mirrored?.won).toBe(!live.tradedSideWon);
+    // Same notional cap, not the same share count: the other leg costs about
+    // `1 - price`, so matching shares would stake several times the money.
+    const staked = (mirrored?.avgPrice ?? 0) * (mirrored?.shares ?? 0);
+    expect(staked).toBeLessThanOrEqual(DEFAULT_LAST_ENTRY_CONFIG.contested.maxNotionalUsd + 0.01);
+  });
+
+  it('does not mirror a window the live bot stayed out of', async () => {
+    const h = build({
+      strategyMode: 'contested',
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minEdge: 0.99 },
+      shadow: { enabled: true, label: 'reverse', mode: 'mirror' as const, overrides: {} },
+    });
+    await runWindow(h, () => S0, 0.8);
+    expect(h.bot.summary().traded).toBe(0);
+    expect(h.bot.shadowSummary()?.traded).toBe(0);
+    expect(h.bot.shadowWindows(10)[0]?.blockedBy).toMatch(/live did not want a side/);
+  });
+
+  it('mirrors without waiting out the settling period', async () => {
+    // A settling period longer than the whole band stops the live side from
+    // ever sending. The mirror acts on the model's view rather than on that
+    // order, so it must still enter — which is the only way to show it is not
+    // inheriting the delay.
+    const h = build({
+      strategyMode: 'contested',
+      // Longer than the whole 2.5-90s band, so the live side can never satisfy
+      // it. A 60s period would now be satisfiable inside a 90s band.
+      minStableMs: 200_000,
+      shadow: { enabled: true, label: 'reverse', mode: 'mirror' as const, overrides: {} },
+    });
+    await runWindow(h, () => S0, 0.8);
+    expect(h.bot.summary().traded).toBe(0);
+    expect(h.bot.shadowSummary()?.traded).toBe(1);
+  });
+
+  it('does not move the shadow P&L while a position is merely open', async () => {
+    // The live side is scored from its journal, which gains a row only at
+    // settlement. If the shadow books its entry fee immediately the two are on
+    // different bases mid-window and the comparison drifts against it.
+    const h = build({
+      strategyMode: 'contested',
+      shadow: { enabled: true, label: 'reverse', mode: 'mirror' as const, overrides: {} },
+    });
+    const { bot, feed, clock } = h;
+    feed.emit({ type: 'pmMarket', ts: clock.now(), market });
+    for (let t = -90; t < 0; t += 0.1) {
+      const ts = OPEN + t * 1000;
+      clock.setTime(ts);
+      feed.emit({ type: 'book', ts, book: depth(ts, S0) });
+      if (Math.abs(t % 1) < 1e-9) feed.emit({ type: 'reference', ts, price: S0, source: 'test' });
+    }
+    // Run to just before the close, so a position is open but nothing settled.
+    for (let t = 0; t <= 296; t += 0.25) {
+      const ts = OPEN + t * 1000;
+      clock.setTime(ts);
+      feed.emit({ type: 'book', ts, book: depth(ts, S0) });
+      if (Math.abs(t % 1) < 1e-9) feed.emit({ type: 'reference', ts, price: S0, source: 'test' });
+      feed.emit({ type: 'pmBook', ts, book: pmBook(ts, 0.8) });
+      await bot.tick();
+    }
+    const open = bot.shadowSummary();
+    expect(open?.traded).toBeGreaterThan(0);
+    expect(open?.feesUsd).toBeGreaterThan(0);
+    // Fees paid, position held, nothing resolved — P&L must still read zero.
+    expect(open?.pnlUsd).toBe(0);
+  });
+
+  it('buys the opposite leg when invertSide is on', async () => {
+    const base = {
+      strategyMode: 'contested' as const,
+      // A mirror shadow beside an inverted live side is circular, so the two
+      // are not allowed together; this run has no shadow.
+      shadow: { enabled: false, label: '', mode: 'config' as const, overrides: {} },
+    };
+    const plain = build(base);
+    await runWindow(plain, () => S0, 0.8);
+    const a = JSON.parse(readFileSync(plain.journalPath, 'utf8').trim()) as JournalEntry;
+
+    const flipped = build({
+      ...base,
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, invertSide: true },
+    });
+    await runWindow(flipped, () => S0, 0.8);
+    const b = JSON.parse(readFileSync(flipped.journalPath, 'utf8').trim()) as JournalEntry;
+
+    expect(a.traded).toBe(true);
+    expect(b.traded).toBe(true);
+    expect(b.outcome).not.toBe(a.outcome);
+    // The opposite leg costs about `1 - price`, so the same notional buys far
+    // fewer shares. Carrying the original size across would stake several
+    // times the money.
+    expect(b.avgPrice as number).toBeGreaterThan(a.avgPrice as number);
+    expect(b.shares).toBeLessThan(a.shares);
+    const staked = (b.avgPrice as number) * b.shares;
+    expect(staked).toBeLessThanOrEqual(DEFAULT_LAST_ENTRY_CONFIG.contested.maxNotionalUsd + 0.01);
+  });
+
+  it('refuses an inverted live side beside a mirror shadow', () => {
+    // The shadow would mirror an already-inverted side, which is the original
+    // strategy again — two names for one position, and a meaningless compare.
+    const errs = validateLastEntryConfig({
+      ...DEFAULT_LAST_ENTRY_CONFIG,
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, invertSide: true },
+      shadow: { enabled: true, label: 'reverse', mode: 'mirror', overrides: {} },
+    } as LastEntryBotConfig);
+    expect(errs.join(' ')).toMatch(/circular/);
+  });
+
+  it('keeps the shadow fixed when the live gates are retuned', async () => {
+    // A baseline that moves whenever live is adjusted measures nothing, so
+    // `inheritLive: false` has to hold the shadow still.
+    const pinned = {
+      enabled: true,
+      label: 'baseline',
+      mode: 'config' as const,
+      inheritLive: false,
+      overrides: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxEntryPrice: 0.4, minSecondsToExpiry: 2.5 },
+    };
+    const loose = build({ strategyMode: 'contested', shadow: pinned });
+    await runWindow(loose, () => S0, 0.8);
+    const a = loose.bot.shadowSummary();
+
+    // Same shadow, but the *live* side is retuned to something that cannot
+    // trade at all. The shadow must be unmoved.
+    const tightLive = build({
+      strategyMode: 'contested',
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, maxEntryPrice: 0.02, minEdge: 0.99 },
+      shadow: pinned,
+    });
+    await runWindow(tightLive, () => S0, 0.8);
+    const b = tightLive.bot.shadowSummary();
+
+    expect(tightLive.bot.summary().traded).toBe(0);
+    expect(loose.bot.summary().traded).toBeGreaterThan(0);
+    expect(b?.traded).toBe(a?.traded);
+    expect(b?.stakedUsd).toBeCloseTo(a?.stakedUsd ?? 0, 6);
+  });
+
+  it('moves the shadow with live when it is meant to inherit', async () => {
+    // The other half of the switch: a shadow that is a *variant* of live
+    // should track it, or the one field under test is not the only difference.
+    const inheriting = {
+      enabled: true, label: 'variant', mode: 'config' as const,
+      inheritLive: true, overrides: {},
+    };
+    const h = build({
+      strategyMode: 'contested',
+      contested: { ...DEFAULT_LAST_ENTRY_CONFIG.contested, minEdge: 0.99 },
+      shadow: inheriting,
+    });
+    await runWindow(h, () => S0, 0.8);
+    // Live cannot trade, and the shadow inherited the same impossible edge.
+    expect(h.bot.summary().traded).toBe(0);
+    expect(h.bot.shadowSummary()?.traded).toBe(0);
   });
 
   it('stops opening positions once the risk gate trips', async () => {

@@ -57,6 +57,16 @@ body {
 .kill:disabled { opacity: .45; cursor: default; border-color: var(--line); color: var(--muted); }
 
 main { max-width: 1160px; margin: 0 auto; padding: 18px; display: grid; gap: 18px; }
+/*
+ * Grid items default to `min-width: auto`, which means "never shrink below the
+ * content's minimum". A table of nowrap cells has a large minimum, so adding
+ * columns pushed this column past the 1160px cap, `margin: 0 auto` then centred
+ * an over-wide page, and the whole dashboard appeared shifted to the right —
+ * with the table's own `overflow-x` never engaging, because nothing was
+ * overflowing it. Letting the items shrink puts the scrolling back where it
+ * belongs: inside `.table-scroll`.
+ */
+main > * { min-width: 0; }
 
 /* ── hero: the live window ───────────────────────────────────────── */
 .hero {
@@ -217,7 +227,10 @@ tr.qualified td:first-child { border-left: 2px solid var(--accent); }
 .ev { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
 
 /* ── journal ─────────────────────────────────────────────────────── */
-.table-scroll { overflow-x: auto; }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+/* `width: 100%` alone lets a nowrap table stretch its container instead of
+   scrolling; the minimum keeps it honest about needing to scroll. */
+.table-scroll > table { min-width: max-content; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
@@ -239,3 +252,17 @@ tr.empty td { color: var(--muted); text-align: center; font-family: inherit; pad
   .side { font-size: 30px; }
   main { padding: 12px; }
 }
+
+/* The shadow's columns are a hypothetical sitting beside a record of real
+   money, so they are tinted to keep the distinction visible at a glance. */
+.shadow-col { background: rgba(90, 169, 255, .05); }
+th.shadow-col { color: var(--muted); font-style: italic; }
+
+/* Which side's decisions the popup table is showing. */
+.trail-tabs { display: flex; align-items: center; gap: 8px; margin: 10px 0 6px; }
+.tab {
+  background: transparent; color: var(--muted); border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 12px; cursor: pointer; font-size: 12px;
+}
+.tab:hover { border-color: var(--accent); }
+.tab.on { border-color: var(--accent); color: var(--text); background: rgba(90,169,255,.12); }

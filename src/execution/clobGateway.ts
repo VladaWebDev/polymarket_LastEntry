@@ -23,8 +23,18 @@ import type { FetchLike } from '../data/binance/binanceFeed.js';
 import type { CancelResult, ExchangeGateway, PlaceResult } from './types.js';
 
 /** The signed payload the CLOB expects. Shape mirrors the official client. */
+/**
+ * A signed order in the shape the venue's REST API accepts.
+ *
+ * Deliberately *not* the shape the order was signed in. The EIP-712 struct
+ * carries `side` as a uint8 and `salt` as a string, because that is what the
+ * signature is computed over; the API expects `side` as "BUY"/"SELL" and
+ * `salt` as a number. Sending the struct verbatim is a malformed order the
+ * exchange rejects generically. The conversion belongs to whatever produced
+ * the signature — see `clobSigner.ts`.
+ */
 export interface SignedOrder {
-  readonly salt: string;
+  readonly salt: number;
   readonly maker: string;
   readonly signer: string;
   readonly taker: string;
